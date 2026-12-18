@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>AI Plan Pool · Account</title>
+<link rel="stylesheet" href="/app.css">
+<main>
+<header><strong><svg width="32" viewBox="0 0 62 52" aria-hidden="true"><path d="M0 45H27V26H49V8H62" stroke="currentColor" stroke-width="10" fill="none"/></svg>AI Plan Pool</strong></header>
+<h1 id="title">Join the team pool</h1>
+<p id="error" role="alert"></p>
+<form id="account" class="stack">
+<div id="name-field"><label for="username">Choose a username</label>
+<input id="username" autocomplete="username" maxlength="32" required></div>
+<label for="password">Password (12+ characters)</label>
+<input id="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+<label for="confirm">Repeat password</label>
+<input id="confirm" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+<button>Save</button>
+</form>
+<p id="done" hidden>Saved. <a href="/">Sign in</a> with your username and new password.</p>
+</main>
+<script src="/join.js"></script>
+</html>

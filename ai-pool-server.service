@@ -1,0 +1,24 @@
+[Unit]
+Description=AI plan pool web server
+After=network.target
+
+[Service]
+User=ai-pool-server
+Group=ai-pool-server
+EnvironmentFile=/etc/ai-pool-server/server.env
+Environment=AI_POOL_DB=/var/lib/ai-pool-server/pool.db
+ExecStart=/usr/bin/python3 -I -B /opt/ai-pool-server/server.py
+StateDirectory=ai-pool-server
+StateDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

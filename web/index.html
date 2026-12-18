@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Plan Pool · Team pool</title>
+<link rel="stylesheet" href="/app.css">
+<main>
+<header><strong><svg width="32" viewBox="0 0 62 52" aria-hidden="true"><path d="M0 45H27V26H49V8H62" stroke="currentColor" stroke-width="10" fill="none"/></svg>AI Plan Pool</strong>
+<div id="account" hidden><span id="me"></span> <button class="link" id="logout">Sign out</button></div></header>
+<p id="error" role="alert"></p>
+<section id="signed-out" hidden>
+<h1>Team allowance</h1>
+<a id="login" href="/login" hidden>Sign in with GitHub ↗</a>
+<form id="signin" class="stack" hidden><label for="user">Username</label>
+<input id="user" autocomplete="username" required>
+<label for="pass">Password</label>
+<input id="pass" type="password" autocomplete="current-password" required>
+<button>Sign in</button>
+<small>Lost your password? Ask your admin for a reset link.</small></form>
+<p id="setup-note" hidden>Setup is not finished. The admin opens <a href="/setup">/setup</a> with the code from the installer.</p>
+</section>
+<div id="signed-in" hidden>
+<form id="pledge">
+<div class="line"><label for="percent">Weekly AI allowance</label>
+<select aria-label="Provider" id="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option></select></div>
+<div class="amount"><output for="percent" id="value">0</output> for the team</div>
+<div class="track"><div id="bars"></div><input type="range" id="percent" value="0" min="0" max="100"></div>
+<div class="scale"><span>0%</span><span>100%</span></div>
+<footer><div><div id="reading"></div><small id="note" role="status">Monitoring only</small></div><button id="save">Save</button></footer>
+</form>
+<div class="line bottom"><span id="team"></span><span><button class="link" id="admin-toggle" aria-expanded="false" aria-controls="admin" hidden>Admin</button><button class="link" id="toggle" aria-expanded="false" aria-controls="reporters">Devices</button></span></div>
+<section id="reporters" hidden>
+<form id="pair"><label for="code">Code from your terminal</label>
+<div class="line"><input id="code" autocomplete="off" maxlength="9" placeholder="ABCD-EFGH" required><button>Approve</button></div></form>
+<div id="devices"></div>
+</section>
+<section id="admin" hidden>
+<div class="line"><span>Invite links work once and expire in 3 days.</span><button class="link" id="invite">New invite link</button></div>
+<div id="newlink" hidden><div class="line"><input id="link" readonly aria-label="Link to send"><button class="link" id="copy">Copy</button></div><small id="linknote" role="status"></small></div>
+<div id="invites"></div>
+<div id="users"></div>
+</section>
+</div>
+</main>
+<script src="/app.js"></script>
+</html>
