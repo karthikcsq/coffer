@@ -68,7 +68,7 @@ Open `https://coffer.example.com`, sign in with GitHub or with the username your
 Use the same [setup.sh](setup.sh) on your Mac or Linux laptop. You need Python 3.10+ and a signed-in CLI for each provider you use. Choose the flags you want. For both providers, run once without sudo.
 
 ```sh
-bash setup.sh client https://coffer.example.com --codex --statusline
+bash setup.sh client https://coffer.example.com --codex --statusline --worker
 ```
 
 The installer opens your pool and prints a code. Approve it under **Devices**. Save an offer above zero for each provider in the dashboard. Commands live in `~/.local/bin`.
@@ -79,10 +79,20 @@ Already paired with this version? Run `coffer install-codex` to enable the timer
 
 **Claude only**. Omit `--codex`. The `--statusline` flag preserves existing status lines and prints manual integration instructions if needed. Restart Claude Code and send a prompt for your first reading.
 
-Agents on the paired laptop read JSON with this command. Use `~/.local/bin/coffer` if the command is outside your PATH.
+Run tasks against spare team capacity (or local profiles) with:
+
+```sh
+coffer run "Fix the failing unit test"
+coffer run --provider codex --apply "Add edge-case tests"
+```
+
+Use `coffer install-worker` (or `coffer worker` in the foreground) to serve pool jobs when your offer is above 0%. Undo with `coffer uninstall-worker`.
+
+Agents on the paired laptop read JSON with:
 
 ```sh
 coffer status --json
+coffer run --json "Summarize current test failures"
 ```
 
 `mine` holds only your rows. `team.with_headroom` counts members with a fresh reading above their floor. Values ending in `_bp` are hundredths of a percent, so a 20% offer at 86% remaining shows `available_bp: 600`. Readings older than five minutes are ignored.

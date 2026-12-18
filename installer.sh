@@ -4,7 +4,7 @@
 #   No GitHub:    sudo bash setup.sh server --local --url https://pool.example.com
 #   With HTTPS:   sudo bash setup.sh server --local --url https://pool.example.com --https
 #   OAuth: sudo bash setup.sh server --url URL --github-client-id ID --allow 1234,5678
-#   Engineer:     bash setup.sh client https://pool.example.com [--codex] [--statusline]
+#   Engineer:     bash setup.sh client https://pool.example.com [--codex] [--statusline] [--worker]
 set -eu
 
 ROOT=${COFFER_ROOT:-}          # tests install under a scratch root
@@ -28,7 +28,7 @@ HTTPS:     add --https to any server command to install Caddy for automatic cert
            (needs DNS for POOL pointing here and ports 80 and 443 free); --no-https skips the offer
 OAuth:     sudo bash setup.sh server --url https://POOL --github-client-id ID --allow GITHUB_ID,...
            (secret from COFFER_GITHUB_CLIENT_SECRET or a prompt; kept on rerun)
-Engineer:  bash setup.sh client https://POOL [--codex] [--statusline]
+Engineer:  bash setup.sh client https://POOL [--codex] [--statusline] [--worker]
 USAGE
 }
 
@@ -140,7 +140,7 @@ install_server() {
   install -d -m 755 "$PREFIX" "$PREFIX/web" "$UNIT_DIR"
   install -d -m 750 "$ETC"
   install -d -m 700 "$STATE"
-  (cd "$src" && install -m 644 server.py usage.py reporter.py scheduler.py codex_probe.py LICENSE "$PREFIX/" &&
+  (cd "$src" && install -m 644 server.py allocator.py usage.py reporter.py runner.py scheduler.py codex_probe.py LICENSE "$PREFIX/" &&
     install -m 644 web/index.html web/app.js web/app.css web/join.html web/join.js "$PREFIX/web/")
   install -m 644 "$src/coffer.service" "$UNIT_DIR/$SVC.service"
   tmp=$(mktemp "$ETC/.env.XXXXXX")
@@ -321,13 +321,14 @@ report_next() {
 
 install_client() {
   url=${1-}
-  [ -n "$url" ] || die "Usage: bash setup.sh client https://POOL [--codex] [--statusline]"
+  [ -n "$url" ] || die "Usage: bash setup.sh client https://POOL [--codex] [--statusline] [--worker]"
   shift
-  statusline="" codex=""
+  statusline="" codex="" worker=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --statusline) statusline=1 ;;
       --codex) codex=1 ;;
+      --worker) worker=1 ;;
       *) die "Unexpected argument: $1" ;;
     esac
     shift
@@ -345,7 +346,7 @@ install_client() {
   fi
   install -d -m 700 "$share"
   install -d -m 755 "$bin"
-  install -m 644 "$src/reporter.py" "$src/usage.py" "$src/codex_probe.py" "$src/scheduler.py" "$share/"
+  install -m 644 "$src/reporter.py" "$src/allocator.py" "$src/runner.py" "$src/usage.py" "$src/codex_probe.py" "$src/scheduler.py" "$share/"
   printf '#!/bin/sh\nexec python3 -I -B "%s/reporter.py" "$@"\n' "$share" >"$bin/coffer"
   chmod 755 "$bin/coffer"
   echo "Installed $bin/coffer"
@@ -357,6 +358,11 @@ install_client() {
     "$bin/coffer" install-codex ||
       die "Device paired. Fix the scheduler error above, then run $bin/coffer install-codex."
     echo "Save a Codex offer above 0% in your dashboard to start reporting."
+  fi
+  if [ -n "$worker" ]; then
+    "$bin/coffer" install-worker ||
+      die "Device paired. Fix the scheduler error above, then run $bin/coffer install-worker."
+    echo "Pool worker enabled. It runs tasks while you offer capacity above your floor."
   fi
   case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH to run coffer directly." ;; esac
 }

@@ -24,8 +24,16 @@ function draw(){
   const dirty=pct!==row.pledge_bp/100;
   $("save").disabled=!dirty||pending;
   $("save").textContent=dirty?"Save":pct?"Saved":"Off";
-  $("note").textContent=(dirty?"Unsaved · ":row.available_bp?row.available_bp/100+"% estimated · ":"")+"Monitoring only";
-  $("team").textContent=data.team.with_headroom[p]+" of "+data.team.members+" members with capacity";
+  const workers=(data.team.workers||{})[p]||0;
+  const spare=((data.team.available_bp||{})[p]||0)/100;
+  const parts=[];
+  if(dirty)parts.push("Unsaved");
+  else if(row.paused)parts.push("Paused");
+  else if(row.reserved_bp)parts.push((row.reserved_bp/100)+"% in flight");
+  else if(row.available_bp)parts.push((row.available_bp/100)+"% available");
+  parts.push(workers+" worker"+(workers===1?"":"s"));
+  $("note").textContent=parts.join(" · ");
+  $("team").textContent=data.team.with_headroom[p]+" of "+data.team.members+" ready · "+spare+"% spare";
 }
 function expand(show){
   $("reporters").hidden=!show;
@@ -46,14 +54,19 @@ async function load(){
   if(!doc.signed_in || (data && data.me!==doc.me)){
     data=null; csrf="";
     for(const key of Object.keys(drafts))delete drafts[key];
-    $("admin").hidden=$("newlink").hidden=true;
+    $("admin").hidden=$("newlink").hidden=$("activity").hidden=true;
     $("link").value="";
     $("invites").replaceChildren();
     $("users").replaceChildren();
+    $("jobs").replaceChildren();
     if(!doc.signed_in)return;
   }
   $("admin-toggle").hidden=!doc.admin;
   if(doc.admin)drawAdmin(doc.admin);
+  const jobs=doc.recent_jobs||[];
+  $("activity-toggle").hidden=!jobs.length;
+  if(!jobs.length)$("activity").hidden=true;
+  drawJobs(jobs);
   if(!data)expand(location.pathname==="/pair"||sessionStorage.getItem("pair")==="yes");
   data=doc;
   csrf=doc.csrf;
@@ -86,6 +99,15 @@ function row(text,buttons){
   return line;
 }
 const day=t=>new Date(t*1000).toLocaleString([], {dateStyle:"medium",timeStyle:"short"});
+function drawJobs(jobs){
+  $("jobs").replaceChildren(...jobs.map(j=>{
+    const l=row(j.donor?j.borrower+" ← "+j.donor:j.borrower,[]);
+    const s=document.createElement("small");
+    s.textContent=[j.provider,j.status].join(" · ");
+    l.append(s);
+    return l;
+  }));
+}
 function showLink(doc,what){
   $("link").value=doc.url;
   $("newlink").hidden=false;
@@ -101,6 +123,7 @@ function drawAdmin(admin){
     return row(u.username+(u.admin?" · admin":"")+(u.disabled?" · disabled":""),buttons);
   }));
 }
+$("activity-toggle").onclick=()=>{const show=$("activity").hidden;$("activity").hidden=!show;$("activity-toggle").setAttribute("aria-expanded",String(show))};
 $("admin-toggle").onclick=()=>{const show=$("admin").hidden;$("admin").hidden=!show;$("admin-toggle").setAttribute("aria-expanded",String(show))};
 $("invite").onclick=()=>act(async()=>showLink(await post("/api/admin/invite",{}),"Invite"));
 $("copy").onclick=async()=>{

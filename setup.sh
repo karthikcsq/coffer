@@ -4,7 +4,7 @@
 #   No GitHub:    sudo bash setup.sh server --local --url https://pool.example.com
 #   With HTTPS:   sudo bash setup.sh server --local --url https://pool.example.com --https
 #   OAuth: sudo bash setup.sh server --url URL --github-client-id ID --allow 1234,5678
-#   Engineer:     bash setup.sh client https://pool.example.com [--codex] [--statusline]
+#   Engineer:     bash setup.sh client https://pool.example.com [--codex] [--statusline] [--worker]
 set -eu
 
 ROOT=${COFFER_ROOT:-}          # tests install under a scratch root
@@ -28,7 +28,7 @@ HTTPS:     add --https to any server command to install Caddy for automatic cert
            (needs DNS for POOL pointing here and ports 80 and 443 free); --no-https skips the offer
 OAuth:     sudo bash setup.sh server --url https://POOL --github-client-id ID --allow GITHUB_ID,...
            (secret from COFFER_GITHUB_CLIENT_SECRET or a prompt; kept on rerun)
-Engineer:  bash setup.sh client https://POOL [--codex] [--statusline]
+Engineer:  bash setup.sh client https://POOL [--codex] [--statusline] [--worker]
 USAGE
 }
 
@@ -140,7 +140,7 @@ install_server() {
   install -d -m 755 "$PREFIX" "$PREFIX/web" "$UNIT_DIR"
   install -d -m 750 "$ETC"
   install -d -m 700 "$STATE"
-  (cd "$src" && install -m 644 server.py usage.py reporter.py scheduler.py codex_probe.py LICENSE "$PREFIX/" &&
+  (cd "$src" && install -m 644 server.py allocator.py usage.py reporter.py runner.py scheduler.py codex_probe.py LICENSE "$PREFIX/" &&
     install -m 644 web/index.html web/app.js web/app.css web/join.html web/join.js "$PREFIX/web/")
   install -m 644 "$src/coffer.service" "$UNIT_DIR/$SVC.service"
   tmp=$(mktemp "$ETC/.env.XXXXXX")
@@ -321,13 +321,14 @@ report_next() {
 
 install_client() {
   url=${1-}
-  [ -n "$url" ] || die "Usage: bash setup.sh client https://POOL [--codex] [--statusline]"
+  [ -n "$url" ] || die "Usage: bash setup.sh client https://POOL [--codex] [--statusline] [--worker]"
   shift
-  statusline="" codex=""
+  statusline="" codex="" worker=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --statusline) statusline=1 ;;
       --codex) codex=1 ;;
+      --worker) worker=1 ;;
       *) die "Unexpected argument: $1" ;;
     esac
     shift
@@ -345,7 +346,7 @@ install_client() {
   fi
   install -d -m 700 "$share"
   install -d -m 755 "$bin"
-  install -m 644 "$src/reporter.py" "$src/usage.py" "$src/codex_probe.py" "$src/scheduler.py" "$share/"
+  install -m 644 "$src/reporter.py" "$src/allocator.py" "$src/runner.py" "$src/usage.py" "$src/codex_probe.py" "$src/scheduler.py" "$share/"
   printf '#!/bin/sh\nexec python3 -I -B "%s/reporter.py" "$@"\n' "$share" >"$bin/coffer"
   chmod 755 "$bin/coffer"
   echo "Installed $bin/coffer"
@@ -357,6 +358,11 @@ install_client() {
     "$bin/coffer" install-codex ||
       die "Device paired. Fix the scheduler error above, then run $bin/coffer install-codex."
     echo "Save a Codex offer above 0% in your dashboard to start reporting."
+  fi
+  if [ -n "$worker" ]; then
+    "$bin/coffer" install-worker ||
+      die "Device paired. Fix the scheduler error above, then run $bin/coffer install-worker."
+    echo "Pool worker enabled. It runs tasks while you offer capacity above your floor."
   fi
   case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH to run coffer directly." ;; esac
 }
@@ -427,13 +433,28 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-FULL = 10000
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from allocator import (  # noqa: E402
+    DEFAULT_RESERVE_BP,
+    FRESH,
+    FULL,
+    LEASE_TTL,
+    QUIET_TTL,
+    WORKER_TTL,
+    donor_headroom,
+    exhaustion_fraction,
+    pick_donor,
+    pick_queued_job,
+)
 PROVIDERS = ("claude", "codex")
-FRESH = 300  # a reading older than this is ignored
 SESSION_TTL = 12 * 3600
 STATE_TTL = 600
 PAIR_TTL = 600
 MAX_BODY = 16 * 1024
+MAX_JOB_BODY = 8 * 1024 * 1024
+MAX_PROMPT = 128 * 1024
+MAX_OUTPUT = 1024 * 1024
+CLAIM_GRACE = 2
 SESSION_COOKIE = "__Host-coffer_session"
 STATE_COOKIE = "__Host-coffer_state"
 SETUP_COOKIE = "__Host-coffer_setup"
@@ -463,6 +484,22 @@ CREATE TABLE IF NOT EXISTS pairings (token_hash TEXT PRIMARY KEY, user_code TEXT
 CREATE TABLE IF NOT EXISTS devices (token_hash TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL,
   user_id INTEGER NOT NULL, name TEXT NOT NULL, scope TEXT NOT NULL,
   created INTEGER NOT NULL, last_used INTEGER);
+CREATE TABLE IF NOT EXISTS donor_state (user_id INTEGER NOT NULL, provider TEXT NOT NULL,
+  quiet_until INTEGER NOT NULL DEFAULT 0, last_served INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, provider));
+CREATE TABLE IF NOT EXISTS borrower_state (user_id INTEGER PRIMARY KEY,
+  last_served INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS leases (id TEXT PRIMARY KEY, donor_id INTEGER NOT NULL,
+  borrower_id INTEGER NOT NULL, provider TEXT NOT NULL, reserve_bp INTEGER NOT NULL,
+  status TEXT NOT NULL, job_id TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+  settled_at INTEGER, actual_bp INTEGER);
+CREATE TABLE IF NOT EXISTS workers (device_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+  providers TEXT NOT NULL, status TEXT NOT NULL, active_job_id TEXT, last_seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, seq INTEGER NOT NULL,
+  borrower_id INTEGER NOT NULL, donor_id INTEGER, worker_device_id TEXT, lease_id TEXT,
+  provider TEXT NOT NULL, model TEXT, prompt TEXT NOT NULL, mode TEXT NOT NULL,
+  status TEXT NOT NULL, bundle_b64 TEXT, stdout TEXT, stderr TEXT, patch TEXT,
+  exit_code INTEGER, error TEXT, created INTEGER NOT NULL, started INTEGER, finished INTEGER);
 """
 
 
@@ -947,7 +984,7 @@ class App:
         if not auth_header or not auth_header.startswith("Bearer "):
             raise HTTPError(401, "missing token")
         rows = self.s.q(
-            "SELECT d.token_hash, d.user_id, d.scope, u.github_id, u.login FROM devices d "
+            "SELECT d.token_hash, d.user_id, d.scope, u.github_id, u.login, d.id FROM devices d "
             "JOIN users u ON u.id = d.user_id WHERE d.token_hash = ?",
             (digest(auth_header[7:].strip()),),
         )
@@ -961,7 +998,12 @@ class App:
             "UPDATE devices SET last_used = ? WHERE token_hash = ?",
             (self.now(), rows[0][0]),
         )
-        return {"user_id": rows[0][1], "login": rows[0][4], "token_hash": rows[0][0]}
+        return {
+            "user_id": rows[0][1],
+            "login": rows[0][4],
+            "token_hash": rows[0][0],
+            "device_id": rows[0][5],
+        }
 
     def begin_login(self):
         if self.org is not None and self.c.app is None:
@@ -1174,6 +1216,7 @@ class App:
         """End every session, device and reset link for one account."""
         db.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
         db.execute("DELETE FROM devices WHERE user_id = ?", (uid,))
+        db.execute("DELETE FROM workers WHERE user_id = ?", (uid,))
         db.execute("DELETE FROM links WHERE user_id = ?", (uid,))
 
     def admin_view(self) -> dict:
@@ -1382,69 +1425,184 @@ class App:
             self.c.load_app()
         return self.install_url()
 
-    # Pool data
+    # Pool data & allocation
 
-    def status(self, user_id: int, with_devices: bool) -> dict:
-        now = self.now()
+    def _active_member_map(self) -> dict[int, str]:
         if self.c.local:
-            members = self.s.q(
-                "SELECT u.id, u.login FROM users u JOIN accounts a ON a.user_id = u.id "
-                "WHERE a.disabled = 0"
-            )
-        else:
-            allowed = self.members()
-            members = [
-                (uid, login)
-                for uid, login, gid in self.s.q(
-                    "SELECT id, login, github_id FROM users"
+            return dict(
+                self.s.q(
+                    "SELECT u.id, u.login FROM users u JOIN accounts a ON a.user_id = u.id "
+                    "WHERE a.disabled = 0"
                 )
-                if gid in allowed
-            ]
-        ids = {m[0] for m in members}
+            )
+        allowed = self.members()
+        return {
+            uid: login
+            for uid, login, gid in self.s.q("SELECT id, login, github_id FROM users")
+            if gid in allowed
+        }
+
+    def _sweep_expired(self, db, now: int) -> None:
+        db.execute(
+            "UPDATE leases SET status = 'released', settled_at = ? "
+            "WHERE status = 'active' AND expires <= ?",
+            (now, now),
+        )
+        db.execute(
+            "UPDATE workers SET status = 'offline', active_job_id = NULL "
+            "WHERE status != 'offline' AND last_seen <= ?",
+            (now - WORKER_TTL,),
+        )
+
+    def _candidates(
+        self,
+        db,
+        member_map: dict[int, str],
+        now: int,
+        provider: str | None = None,
+    ) -> list[dict]:
+        self._sweep_expired(db, now)
+        lease_rows = db.execute(
+            "SELECT donor_id, provider, COUNT(*), COALESCE(SUM(reserve_bp), 0) "
+            "FROM leases WHERE status = 'active' AND expires > ? GROUP BY donor_id, provider",
+            (now,),
+        ).fetchall()
+        leases = {(r[0], r[1]): (r[2], r[3]) for r in lease_rows}
+        sql = (
+            "SELECT p.user_id, p.provider, p.pledge_bp, r.remaining, r.reset, r.observed, "
+            "r.blocked, COALESCE(ds.quiet_until, 0), COALESCE(ds.last_served, 0) "
+            "FROM pledges p "
+            "LEFT JOIN readings r ON r.user_id = p.user_id AND r.provider = p.provider "
+            "LEFT JOIN donor_state ds ON ds.user_id = p.user_id AND ds.provider = p.provider"
+        )
+        params: tuple = ()
+        if provider in PROVIDERS:
+            sql += " WHERE p.provider = ?"
+            params = (provider,)
+        out = []
+        for (
+            uid,
+            prov,
+            pledge_bp,
+            remaining,
+            reset,
+            observed,
+            blocked,
+            quiet_until,
+            last_served,
+        ) in db.execute(sql, params):
+            if uid not in member_map:
+                continue
+            active_cnt, reserved_bp = leases.get((uid, prov), (0, 0))
+            avail = donor_headroom(
+                pledge_bp=pledge_bp,
+                remaining=remaining,
+                reset=reset,
+                observed=observed,
+                blocked=bool(blocked),
+                quiet_until=quiet_until,
+                reserved_bp=reserved_bp,
+                active_leases=active_cnt,
+                now=now,
+            )
+            out.append(
+                {
+                    "user_id": uid,
+                    "login": member_map[uid],
+                    "provider": prov,
+                    "pledge_bp": pledge_bp,
+                    "remaining": remaining,
+                    "reset": reset,
+                    "observed": observed,
+                    "blocked": bool(blocked) if remaining is not None else False,
+                    "quiet_until": quiet_until,
+                    "last_served": last_served,
+                    "reserved_bp": reserved_bp,
+                    "active_leases": active_cnt,
+                    "available_bp": avail,
+                }
+            )
+        return out
+
+    def status(
+        self, user_id: int, with_devices: bool, with_jobs: bool = False
+    ) -> dict:
+        now = self.now()
+        member_map = self._active_member_map()
+        rows, worker_rows = self.s.tx(
+            lambda db: (
+                self._candidates(db, member_map, now),
+                db.execute(
+                    "SELECT user_id, providers FROM workers "
+                    "WHERE status != 'offline' AND last_seen > ?",
+                    (now - WORKER_TTL,),
+                ).fetchall(),
+            )
+        )
         pledged = dict.fromkeys(PROVIDERS, 0)
         headroom = dict.fromkeys(PROVIDERS, 0)
-        mine = {
-            p: {"pledge_bp": 0, "reading": None, "available_bp": 0} for p in PROVIDERS
-        }
-        rows = self.s.q(
-            "SELECT p.user_id, p.provider, p.pledge_bp, r.remaining, r.reset, r.observed, r.blocked "
-            "FROM pledges p LEFT JOIN readings r ON r.user_id = p.user_id AND r.provider = p.provider"
-        )
-        for uid, prov, pledge, remaining, reset, observed, blocked in rows:
-            if uid not in ids:
+        avail_sum = dict.fromkeys(PROVIDERS, 0)
+        res_sum = dict.fromkeys(PROVIDERS, 0)
+        worker_counts = dict.fromkeys(PROVIDERS, 0)
+        for w_uid, w_provs in worker_rows:
+            if w_uid not in member_map:
                 continue
+            for p in w_provs.split(","):
+                p = p.strip()
+                if p in worker_counts:
+                    worker_counts[p] += 1
+
+        mine = {
+            p: {
+                "pledge_bp": 0,
+                "reading": None,
+                "available_bp": 0,
+                "reserved_bp": 0,
+                "paused": False,
+            }
+            for p in PROVIDERS
+        }
+        for c in rows:
+            prov = c["provider"]
             pledged[prov] += 1
-            fresh = (
-                remaining is not None
-                and observed > now - FRESH
-                and reset > now
-                and not blocked
-            )
-            available = max(0, remaining - (FULL - pledge)) if fresh else 0
-            if available > 0:
+            avail_sum[prov] += c["available_bp"]
+            res_sum[prov] += c["reserved_bp"]
+            if c["available_bp"] > 0:
                 headroom[prov] += 1
-            if uid == user_id:
+            if c["user_id"] == user_id:
+                rem = c["remaining"]
+                fresh = (
+                    rem is not None
+                    and c["observed"] > now - FRESH
+                    and c["reset"] > now
+                    and not c["blocked"]
+                )
                 mine[prov] = {
-                    "pledge_bp": pledge,
-                    "available_bp": available,
+                    "pledge_bp": c["pledge_bp"],
+                    "available_bp": c["available_bp"],
+                    "reserved_bp": c["reserved_bp"],
+                    "paused": c["quiet_until"] > now,
                     "reading": None
-                    if remaining is None
+                    if rem is None
                     else {
-                        "remaining_bp": remaining,
-                        "reset": reset,
-                        "observed": observed,
-                        "blocked": bool(blocked),
+                        "remaining_bp": rem,
+                        "reset": c["reset"],
+                        "observed": c["observed"],
+                        "blocked": c["blocked"],
                         "fresh": fresh,
                     },
                 }
-        login = next((m[1] for m in members if m[0] == user_id), "")
+        login = member_map.get(user_id, "")
         out = {
             "me": login,
             "mine": mine,
             "team": {
-                "members": len(members),
+                "members": len(member_map),
                 "pledged": pledged,
                 "with_headroom": headroom,
+                "available_bp": avail_sum,
+                "reserved_bp": res_sum,
+                "workers": worker_counts,
             },
             "units": "bp is hundredths of a percent; 10000 = 100%",
         }
@@ -1455,6 +1613,27 @@ class App:
                     "SELECT id, name, created, last_used FROM devices WHERE user_id = ? ORDER BY created",
                     (user_id,),
                 )
+            ]
+        if with_jobs:
+            job_rows = self.s.q(
+                "SELECT j.id, j.provider, j.status, j.borrower_id, j.donor_id, "
+                "j.created, j.started, j.finished, j.exit_code "
+                "FROM jobs j ORDER BY j.seq DESC LIMIT 10"
+            )
+            out["recent_jobs"] = [
+                {
+                    "id": j[0],
+                    "provider": j[1],
+                    "status": j[2],
+                    "borrower": member_map.get(j[3], "member"),
+                    "donor": member_map.get(j[4], "") if j[4] else None,
+                    "created": j[5],
+                    "started": j[6],
+                    "finished": j[7],
+                    "exit_code": j[8],
+                }
+                for j in job_rows
+                if j[3] in member_map
             ]
         return out
 
@@ -1473,6 +1652,10 @@ class App:
                 "DELETE FROM readings WHERE user_id = ? AND provider = ?",
                 (user_id, doc["provider"]),
             )
+            self.s.q(
+                "DELETE FROM donor_state WHERE user_id = ? AND provider = ?",
+                (user_id, doc["provider"]),
+            )
         else:
             self.s.q(
                 "INSERT INTO pledges VALUES (?, ?, ?) ON CONFLICT(user_id, provider) "
@@ -1480,26 +1663,528 @@ class App:
                 (user_id, doc["provider"], pct * 100),
             )
 
-    def report(self, user_id: int, doc) -> None:
-        r = validate_report(doc, self.now())
-        self.s.q(
-            "INSERT INTO readings SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS "
-            "(SELECT 1 FROM pledges WHERE user_id=? AND provider=?) "
+    def _record_reading(
+        self, db, user_id: int, r: dict, now: int, *, attributed_lease: bool = False
+    ) -> None:
+        prov = r["provider"]
+        has_pledge = db.execute(
+            "SELECT 1 FROM pledges WHERE user_id = ? AND provider = ?",
+            (user_id, prov),
+        ).fetchone()
+        if not has_pledge:
+            return
+        prev = db.execute(
+            "SELECT remaining, reset FROM readings WHERE user_id = ? AND provider = ?",
+            (user_id, prov),
+        ).fetchone()
+        db.execute(
+            "INSERT INTO readings VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(user_id, provider) DO UPDATE SET "
             "remaining = excluded.remaining, reset = excluded.reset, observed = excluded.observed, "
             "blocked = excluded.blocked WHERE readings.reset <= excluded.observed OR "
             "(readings.reset = excluded.reset AND excluded.remaining <= readings.remaining)",
-            (
-                user_id,
-                r["provider"],
-                r["remaining"],
-                r["reset"],
-                self.now(),
-                int(r["blocked"]),
-                user_id,
-                r["provider"],
-            ),
+            (user_id, prov, r["remaining"], r["reset"], now, int(r["blocked"])),
         )
+        if not prev or prev[1] != r["reset"]:
+            db.execute(
+                "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                "VALUES (?, ?, 0, 0) ON CONFLICT(user_id, provider) DO UPDATE SET quiet_until = 0",
+                (user_id, prov),
+            )
+            return
+        if not attributed_lease and r["remaining"] < prev[0]:
+            pool_active = db.execute(
+                "SELECT 1 FROM leases WHERE donor_id = ? AND provider = ? "
+                "AND (status = 'active' OR (status = 'settled' AND settled_at >= ?)) LIMIT 1",
+                (user_id, prov, now - 30),
+            ).fetchone()
+            if not pool_active:
+                db.execute(
+                    "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                    "VALUES (?, ?, ?, 0) ON CONFLICT(user_id, provider) "
+                    "DO UPDATE SET quiet_until = excluded.quiet_until",
+                    (user_id, prov, now + QUIET_TTL),
+                )
+
+    def report(self, user_id: int, doc, *, attributed_lease: bool = False) -> None:
+        now = self.now()
+        r = validate_report(doc, now)
+        self.s.tx(
+            lambda db: self._record_reading(
+                db, user_id, r, now, attributed_lease=attributed_lease
+            )
+        )
+
+    # Leases & pooled execution
+
+    def acquire_lease(self, borrower_id: int, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        prov = doc.get("provider", "auto")
+        if prov != "auto" and prov not in PROVIDERS:
+            raise HTTPError(400, "provider must be claude, codex or auto")
+        reserve_bp = doc.get("reserve_bp", DEFAULT_RESERVE_BP)
+        if type(reserve_bp) is not int or not 1 <= reserve_bp <= FULL:
+            raise HTTPError(400, "reserve_bp must be 1-10000")
+        donor_login = doc.get("donor_login")
+        if donor_login is not None and not isinstance(donor_login, str):
+            raise HTTPError(400, "donor_login must be a string")
+        now = self.now()
+        member_map = self._active_member_map()
+
+        def take(db):
+            cands = self._candidates(
+                db, member_map, now, None if prov == "auto" else prov
+            )
+            if donor_login:
+                cands = [c for c in cands if c["login"] == donor_login]
+            chosen = pick_donor(cands, min_bp=1)
+            if not chosen:
+                return None
+            hold = min(reserve_bp, chosen["available_bp"])
+            lease_id = secrets.token_hex(12)
+            db.execute(
+                "INSERT INTO leases (id, donor_id, borrower_id, provider, reserve_bp, "
+                "status, job_id, created, expires) VALUES (?, ?, ?, ?, ?, 'active', NULL, ?, ?)",
+                (
+                    lease_id,
+                    chosen["user_id"],
+                    borrower_id,
+                    chosen["provider"],
+                    hold,
+                    now,
+                    now + LEASE_TTL,
+                ),
+            )
+            db.execute(
+                "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                "VALUES (?, ?, 0, ?) ON CONFLICT(user_id, provider) "
+                "DO UPDATE SET last_served = excluded.last_served",
+                (chosen["user_id"], chosen["provider"], now),
+            )
+            db.execute(
+                "INSERT INTO borrower_state (user_id, last_served) VALUES (?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET last_served = excluded.last_served",
+                (borrower_id, now),
+            )
+            return {
+                "lease_id": lease_id,
+                "donor": chosen["login"],
+                "provider": chosen["provider"],
+                "reserve_bp": hold,
+                "available_after_bp": chosen["available_bp"] - hold,
+                "expires": now + LEASE_TTL,
+            }
+
+        lease = self.s.tx(take)
+        if not lease:
+            raise HTTPError(
+                409, "no spare capacity available above protected baselines"
+            )
+        return lease
+
+    def release_lease(self, user_id: int, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        lease_id = doc.get("lease_id")
+        status = doc.get("status", "settled")
+        if not isinstance(lease_id, str) or status not in ("settled", "released"):
+            raise HTTPError(400, "invalid lease release request")
+        now = self.now()
+
+        def rel(db):
+            row = db.execute(
+                "SELECT borrower_id, donor_id FROM leases WHERE id = ? AND status = 'active'",
+                (lease_id,),
+            ).fetchone()
+            if not row:
+                return False
+            if user_id not in (row[0], row[1]):
+                raise HTTPError(403, "lease belongs to another member")
+            db.execute(
+                "UPDATE leases SET status = ?, settled_at = ? WHERE id = ?",
+                (status, now, lease_id),
+            )
+            return True
+
+        ok = self.s.tx(rel)
+        if not ok:
+            raise HTTPError(404, "active lease not found")
+        return {"ok": True, "lease_id": lease_id, "status": status}
+
+    @staticmethod
+    def _clean_providers(raw) -> list[str]:
+        if not isinstance(raw, list) or not raw:
+            raise HTTPError(400, "providers must be a non-empty list")
+        out = []
+        for p in raw:
+            if p not in PROVIDERS:
+                raise HTTPError(400, "provider must be claude or codex")
+            if p not in out:
+                out.append(p)
+        return out
+
+    def worker_heartbeat(self, dev: dict, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        provs = self._clean_providers(doc.get("providers"))
+        status = doc.get("status", "idle")
+        if status not in ("idle", "busy", "offline"):
+            raise HTTPError(400, "invalid worker status")
+        now = self.now()
+        self.s.q(
+            "INSERT INTO workers (device_id, user_id, providers, status, active_job_id, last_seen) "
+            "VALUES (?, ?, ?, ?, NULL, ?) "
+            "ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, "
+            "providers = excluded.providers, status = excluded.status, last_seen = excluded.last_seen",
+            (dev["device_id"], dev["user_id"], ",".join(provs), status, now),
+        )
+        return {"ok": True, "providers": provs, "last_seen": now}
+
+    def worker_claim(self, dev: dict, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        provs = self._clean_providers(doc.get("providers"))
+        wait_s = doc.get("wait_s", 0)
+        if type(wait_s) is not int or not 0 <= wait_s <= 5:
+            raise HTTPError(400, "wait_s must be 0-5")
+        member_map = self._active_member_map()
+        deadline = self.clock() + wait_s
+        while True:
+            job = self._try_claim_once(dev, provs, member_map)
+            if job is not None:
+                return {"job": job}
+            if self.clock() >= deadline:
+                return {"job": None}
+            time.sleep(0.25)
+
+    def _try_claim_once(
+        self, dev: dict, provs: list[str], member_map: dict[int, str]
+    ) -> dict | None:
+        now = self.now()
+
+        def claim(db):
+            self._sweep_expired(db, now)
+            db.execute(
+                "INSERT INTO workers (device_id, user_id, providers, status, active_job_id, last_seen) "
+                "VALUES (?, ?, ?, 'idle', NULL, ?) "
+                "ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, "
+                "providers = excluded.providers, status = 'idle', active_job_id = NULL, "
+                "last_seen = excluded.last_seen",
+                (dev["device_id"], dev["user_id"], ",".join(provs), now),
+            )
+            cands = self._candidates(db, member_map, now)
+            my_eligible = {
+                c["provider"]: c
+                for c in cands
+                if c["user_id"] == dev["user_id"]
+                and c["provider"] in provs
+                and c["available_bp"] > 0
+            }
+            if not my_eligible:
+                return None
+
+            idle_workers = db.execute(
+                "SELECT device_id, user_id, providers FROM workers "
+                "WHERE status = 'idle' AND last_seen > ?",
+                (now - WORKER_TTL,),
+            ).fetchall()
+            idle_by_prov: dict[str, set[int]] = {p: set() for p in PROVIDERS}
+            for _did, w_uid, w_provs in idle_workers:
+                if w_uid not in member_map:
+                    continue
+                for wp in w_provs.split(","):
+                    wp = wp.strip()
+                    if wp in idle_by_prov:
+                        idle_by_prov[wp].add(w_uid)
+
+            q_rows = db.execute(
+                "SELECT id, seq, borrower_id, provider, model, prompt, bundle_b64, created "
+                "FROM jobs WHERE status = 'queued' ORDER BY seq ASC"
+            ).fetchall()
+            if not q_rows:
+                return None
+            b_last = dict(
+                db.execute("SELECT user_id, last_served FROM borrower_state").fetchall()
+            )
+            matching = []
+            for r in q_rows:
+                j_prov = r[3]
+                if j_prov == "auto":
+                    ok_provs = list(my_eligible.keys())
+                elif j_prov in my_eligible:
+                    ok_provs = [j_prov]
+                else:
+                    continue
+                # Pick the provider where this worker's donor has the lowest exhaustion.
+                best_p = min(
+                    ok_provs,
+                    key=lambda p: exhaustion_fraction(
+                        my_eligible[p]["pledge_bp"], my_eligible[p]["available_bp"]
+                    ),
+                )
+                # Yield briefly if a strictly fairer idle online worker can take this job.
+                my_c = my_eligible[best_p]
+                my_key = (
+                    exhaustion_fraction(my_c["pledge_bp"], my_c["available_bp"]),
+                    my_c["last_served"],
+                    my_c["user_id"],
+                )
+                fairer_online = False
+                if now - r[7] < CLAIM_GRACE:
+                    for other in cands:
+                        if (
+                            other["user_id"] != dev["user_id"]
+                            and other["available_bp"] > 0
+                            and (j_prov == "auto" or other["provider"] == j_prov)
+                            and other["user_id"] in idle_by_prov.get(other["provider"], set())
+                        ):
+                            o_key = (
+                                exhaustion_fraction(
+                                    other["pledge_bp"], other["available_bp"]
+                                ),
+                                other["last_served"],
+                                other["user_id"],
+                            )
+                            if o_key < my_key:
+                                fairer_online = True
+                                break
+                if fairer_online:
+                    continue
+                matching.append(
+                    {
+                        "id": r[0],
+                        "seq": r[1],
+                        "borrower_id": r[2],
+                        "chosen_provider": best_p,
+                        "model": r[4],
+                        "prompt": r[5],
+                        "bundle_b64": r[6],
+                        "created": r[7],
+                    }
+                )
+            job = pick_queued_job(matching, b_last)
+            if not job:
+                return None
+            prov = job["chosen_provider"]
+            chosen = my_eligible[prov]
+            hold = min(DEFAULT_RESERVE_BP, chosen["available_bp"])
+            lease_id = secrets.token_hex(12)
+            db.execute(
+                "INSERT INTO leases (id, donor_id, borrower_id, provider, reserve_bp, "
+                "status, job_id, created, expires) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                (
+                    lease_id,
+                    dev["user_id"],
+                    job["borrower_id"],
+                    prov,
+                    hold,
+                    job["id"],
+                    now,
+                    now + LEASE_TTL,
+                ),
+            )
+            db.execute(
+                "UPDATE jobs SET status = 'running', donor_id = ?, worker_device_id = ?, "
+                "lease_id = ?, provider = ?, started = ? WHERE id = ?",
+                (dev["user_id"], dev["device_id"], lease_id, prov, now, job["id"]),
+            )
+            db.execute(
+                "UPDATE workers SET status = 'busy', active_job_id = ?, last_seen = ? "
+                "WHERE device_id = ?",
+                (job["id"], now, dev["device_id"]),
+            )
+            db.execute(
+                "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                "VALUES (?, ?, 0, ?) ON CONFLICT(user_id, provider) "
+                "DO UPDATE SET last_served = excluded.last_served",
+                (dev["user_id"], prov, now),
+            )
+            db.execute(
+                "INSERT INTO borrower_state (user_id, last_served) VALUES (?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET last_served = excluded.last_served",
+                (job["borrower_id"], now),
+            )
+            return {
+                "id": job["id"],
+                "provider": prov,
+                "model": job["model"],
+                "prompt": job["prompt"],
+                "bundle_b64": job["bundle_b64"],
+                "lease_id": lease_id,
+                "reserve_bp": hold,
+            }
+
+        return self.s.tx(claim)
+
+    def worker_complete(self, dev: dict, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        job_id = doc.get("job_id")
+        if not isinstance(job_id, str) or not job_id:
+            raise HTTPError(400, "job_id required")
+        exit_code = doc.get("exit_code", 1)
+        if type(exit_code) is not int:
+            raise HTTPError(400, "exit_code must be an integer")
+        stdout = str(doc.get("stdout") or "")[:MAX_OUTPUT]
+        stderr = str(doc.get("stderr") or "")[:MAX_OUTPUT]
+        patch = str(doc.get("patch") or "")[:MAX_OUTPUT]
+        error = str(doc.get("error") or "")[:4096]
+        reading = doc.get("reading")
+        now = self.now()
+        parsed_reading = (
+            validate_report(reading, now) if reading is not None else None
+        )
+
+        def finish(db):
+            row = db.execute(
+                "SELECT worker_device_id, lease_id, status FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPError(404, "job not found")
+            if row[0] != dev["device_id"]:
+                raise HTTPError(403, "job is assigned to another worker")
+            if row[2] != "running":
+                raise HTTPError(409, f"job is {row[2]}")
+            final_status = "completed" if exit_code == 0 and not error else "failed"
+            db.execute(
+                "UPDATE jobs SET status = ?, stdout = ?, stderr = ?, patch = ?, "
+                "exit_code = ?, error = ?, finished = ?, bundle_b64 = NULL WHERE id = ?",
+                (final_status, stdout, stderr, patch, exit_code, error, now, job_id),
+            )
+            if row[1]:
+                db.execute(
+                    "UPDATE leases SET status = 'settled', settled_at = ? "
+                    "WHERE id = ? AND status = 'active'",
+                    (now, row[1]),
+                )
+            db.execute(
+                "UPDATE workers SET status = 'idle', active_job_id = NULL, last_seen = ? "
+                "WHERE device_id = ?",
+                (now, dev["device_id"]),
+            )
+            if parsed_reading is not None:
+                self._record_reading(
+                    db, dev["user_id"], parsed_reading, now, attributed_lease=True
+                )
+            return {"ok": True, "job_id": job_id, "status": final_status}
+
+        return self.s.tx(finish)
+
+    def submit_job(self, borrower_id: int, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        prov = doc.get("provider", "auto")
+        if prov != "auto" and prov not in PROVIDERS:
+            raise HTTPError(400, "provider must be claude, codex or auto")
+        prompt = doc.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT:
+            raise HTTPError(400, "prompt must be a non-empty string")
+        model = doc.get("model")
+        if model is not None and (not isinstance(model, str) or len(model) > 128):
+            raise HTTPError(400, "invalid model")
+        bundle_b64 = doc.get("bundle_b64")
+        if bundle_b64 is not None and (
+            not isinstance(bundle_b64, str) or len(bundle_b64) > 6 * 1024 * 1024
+        ):
+            raise HTTPError(400, "workspace bundle too large")
+        now = self.now()
+        member_map = self._active_member_map()
+
+        def enqueue(db):
+            cands = self._candidates(
+                db, member_map, now, None if prov == "auto" else prov
+            )
+            w_rows = db.execute(
+                "SELECT user_id, providers, status FROM workers "
+                "WHERE status != 'offline' AND last_seen > ?",
+                (now - WORKER_TTL,),
+            ).fetchall()
+            online_uids: dict[str, set[int]] = {p: set() for p in PROVIDERS}
+            for w_uid, w_provs, _st in w_rows:
+                if w_uid not in member_map:
+                    continue
+                for wp in w_provs.split(","):
+                    wp = wp.strip()
+                    if wp in online_uids:
+                        online_uids[wp].add(w_uid)
+            want = PROVIDERS if prov == "auto" else (prov,)
+            if not any(online_uids[p] for p in want):
+                raise HTTPError(
+                    503,
+                    f"no online worker for {prov}. Run `coffer worker` on a contributor machine.",
+                )
+            has_room = any(
+                c["user_id"] in online_uids.get(c["provider"], set())
+                and (c["available_bp"] > 0 or c["active_leases"] > 0)
+                for c in cands
+            )
+            if not has_room:
+                raise HTTPError(
+                    409,
+                    f"no spare {prov} capacity above protected baselines right now",
+                )
+            seq = db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM jobs").fetchone()[0]
+            job_id = secrets.token_hex(12)
+            db.execute(
+                "INSERT INTO jobs (id, seq, borrower_id, provider, model, prompt, mode, "
+                "status, bundle_b64, created) VALUES (?, ?, ?, ?, ?, ?, 'remote', 'queued', ?, ?)",
+                (job_id, seq, borrower_id, prov, model, prompt, bundle_b64, now),
+            )
+            return {"job_id": job_id, "status": "queued", "provider": prov}
+
+        return self.s.tx(enqueue)
+
+    def get_job(self, user_id: int, job_id: str) -> dict:
+        row = self.s.q(
+            "SELECT id, borrower_id, donor_id, provider, model, status, stdout, stderr, "
+            "patch, exit_code, error, created, started, finished FROM jobs WHERE id = ?",
+            (job_id,),
+        )
+        if not row:
+            raise HTTPError(404, "job not found")
+        r = row[0]
+        if user_id not in (r[1], r[2]):
+            raise HTTPError(403, "job belongs to another member")
+        member_map = self._active_member_map()
+        return {
+            "id": r[0],
+            "borrower": member_map.get(r[1], ""),
+            "donor": member_map.get(r[2], "") if r[2] else None,
+            "provider": r[3],
+            "model": r[4],
+            "status": r[5],
+            "stdout": r[6],
+            "stderr": r[7],
+            "patch": r[8],
+            "exit_code": r[9],
+            "error": r[10],
+            "created": r[11],
+            "started": r[12],
+            "finished": r[13],
+        }
+
+    def cancel_job(self, user_id: int, job_id: str) -> dict:
+        now = self.now()
+
+        def cancel(db):
+            row = db.execute(
+                "SELECT borrower_id, status, lease_id FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPError(404, "job not found")
+            if row[0] != user_id:
+                raise HTTPError(403, "job belongs to another member")
+            if row[1] != "queued":
+                raise HTTPError(409, f"cannot cancel job in state {row[1]}")
+            db.execute(
+                "UPDATE jobs SET status = 'cancelled', finished = ? WHERE id = ?",
+                (now, job_id),
+            )
+            if row[2]:
+                db.execute(
+                    "UPDATE leases SET status = 'released', settled_at = ? WHERE id = ?",
+                    (now, row[2]),
+                )
+            return {"ok": True, "id": job_id, "status": "cancelled"}
+
+        return self.s.tx(cancel)
 
     def pair_start(self, doc) -> dict:
         token = doc.get("token") if isinstance(doc, dict) else None
@@ -1546,7 +2231,7 @@ class App:
                 return None
             db.execute("DELETE FROM pairings WHERE token_hash = ?", (row[0],))
             db.execute(
-                "INSERT INTO devices VALUES (?, ?, ?, ?, 'report status', ?, NULL)",
+                "INSERT INTO devices VALUES (?, ?, ?, ?, 'report status execute worker', ?, NULL)",
                 (row[0], secrets.token_hex(6), sess["user_id"], row[1], self.now()),
             )
             return row[1]
@@ -1657,12 +2342,12 @@ class Handler(BaseHTTPRequestHandler):
             raise HTTPError(415, "send a form")
         return urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"))
 
-    def body(self):
+    def body(self, max_bytes: int = MAX_BODY):
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             n = -1
-        if not 0 <= n <= MAX_BODY:
+        if not 0 <= n <= max_bytes:
             raise HTTPError(413, "body too large")
         if "application/json" not in self.headers.get("Content-Type", ""):
             raise HTTPError(415, "send application/json")
@@ -1759,7 +2444,7 @@ class Handler(BaseHTTPRequestHandler):
             if not sess:
                 self.json(200, {"signed_in": False, **auth})
                 return
-            doc = app.status(sess["user_id"], with_devices=True)
+            doc = app.status(sess["user_id"], with_devices=True, with_jobs=True)
             doc.update(signed_in=True, csrf=sess["csrf"], **auth)
             if sess["admin"]:
                 doc["admin"] = app.admin_view()
@@ -1767,6 +2452,12 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/status":
             dev = app.device(self.headers.get("Authorization"), "status")
             self.json(200, app.status(dev["user_id"], with_devices=False))
+        elif url.path.startswith("/api/jobs/") and len(url.path) > len("/api/jobs/"):
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            job_id = url.path[len("/api/jobs/") :]
+            if "/" in job_id:
+                raise HTTPError(404, "not found")
+            self.json(200, app.get_job(dev["user_id"], job_id))
         else:
             raise HTTPError(404, "not found")
 
@@ -1893,6 +2584,10 @@ class Handler(BaseHTTPRequestHandler):
                 "DELETE FROM devices WHERE id = ? AND user_id = ?",
                 (str(dev_id), sess["user_id"]),
             )
+            app.s.q(
+                "DELETE FROM workers WHERE device_id = ? AND user_id = ?",
+                (str(dev_id), sess["user_id"]),
+            )
             self.json(200, {"revoked": dev_id})
         elif path == "/logout":
             sess = self.browser_post()
@@ -1909,7 +2604,32 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/device/revoke":
             dev = app.device(self.headers.get("Authorization"), "status")
             app.s.q("DELETE FROM devices WHERE token_hash = ?", (dev["token_hash"],))
+            app.s.q("DELETE FROM workers WHERE device_id = ?", (dev["device_id"],))
             self.json(200, {"revoked": True})
+        elif path == "/api/leases/acquire":
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            self.json(200, app.acquire_lease(dev["user_id"], self.body()))
+        elif path == "/api/leases/release":
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            self.json(200, app.release_lease(dev["user_id"], self.body()))
+        elif path == "/api/worker/heartbeat":
+            dev = app.device(self.headers.get("Authorization"), "worker")
+            self.json(200, app.worker_heartbeat(dev, self.body()))
+        elif path == "/api/worker/claim":
+            dev = app.device(self.headers.get("Authorization"), "worker")
+            self.json(200, app.worker_claim(dev, self.body()))
+        elif path == "/api/worker/complete":
+            dev = app.device(self.headers.get("Authorization"), "worker")
+            self.json(200, app.worker_complete(dev, self.body(MAX_JOB_BODY)))
+        elif path == "/api/jobs":
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            self.json(200, app.submit_job(dev["user_id"], self.body(MAX_JOB_BODY)))
+        elif path.startswith("/api/jobs/") and path.endswith("/cancel"):
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            job_id = path[len("/api/jobs/") : -len("/cancel")]
+            if not job_id or "/" in job_id:
+                raise HTTPError(404, "not found")
+            self.json(200, app.cancel_job(dev["user_id"], job_id))
         else:
             raise HTTPError(404, "not found")
 
@@ -1931,6 +2651,107 @@ def main():
 
 if __name__ == "__main__":
     main()
+POOL_FILE_END
+cat > "$work/allocator.py" <<'POOL_FILE_END'
+"""Fairness and capacity reservation math for Coffer.
+
+Pure functions only: no SQLite, network, or subprocess access. Used by both
+server.py (inside SQLite transactions) and runner.py (for local multi-profile
+pools).
+"""
+
+from __future__ import annotations
+
+from fractions import Fraction
+
+__all__ = [
+    "DEFAULT_RESERVE_BP",
+    "FRESH",
+    "FULL",
+    "LEASE_TTL",
+    "QUIET_TTL",
+    "WORKER_TTL",
+    "donor_headroom",
+    "exhaustion_fraction",
+    "pick_donor",
+    "pick_queued_job",
+]
+
+FULL = 10000  # 100.00% in basis points
+FRESH = 300  # readings older than 5 minutes are stale
+QUIET_TTL = 60  # seconds to pause lending after unattributed personal drain
+DEFAULT_RESERVE_BP = 100  # 1.00% hold per in-flight turn
+LEASE_TTL = 600  # max seconds an active lease stays held without completion
+WORKER_TTL = 45  # seconds before a silent worker is considered offline
+
+
+def donor_headroom(
+    *,
+    pledge_bp: int,
+    remaining: int | None,
+    reset: int | None,
+    observed: int | None,
+    blocked: bool,
+    quiet_until: int,
+    reserved_bp: int,
+    active_leases: int,
+    now: int,
+    fresh_ttl: int = FRESH,
+    max_concurrent: int = 1,
+) -> int:
+    """Return remaining lendable basis points above the donor's protected floor."""
+    if pledge_bp <= 0:
+        return 0
+    if remaining is None or reset is None or observed is None:
+        return 0
+    if observed <= now - fresh_ttl or reset <= now or blocked:
+        return 0
+    if quiet_until > now:
+        return 0
+    if active_leases >= max_concurrent:
+        return 0
+    floor_bp = FULL - pledge_bp
+    return max(0, remaining - floor_bp - reserved_bp)
+
+
+def exhaustion_fraction(pledge_bp: int, available_bp: int) -> Fraction:
+    """Fraction of the donor's pledge already consumed (0 = untouched, 1 = full)."""
+    if pledge_bp <= 0:
+        return Fraction(1, 1)
+    consumed = max(0, min(pledge_bp, pledge_bp - available_bp))
+    return Fraction(consumed, pledge_bp)
+
+
+def pick_donor(candidates: list[dict], *, min_bp: int = 1) -> dict | None:
+    """Pick the fairest eligible donor: lowest pledge exhaustion, then LRU."""
+    eligible = [c for c in candidates if c.get("available_bp", 0) >= min_bp]
+    if not eligible:
+        return None
+    return min(
+        eligible,
+        key=lambda c: (
+            exhaustion_fraction(c["pledge_bp"], c["available_bp"]),
+            c.get("last_served", 0),
+            c.get("user_id", 0),
+            str(c.get("name", "")),
+        ),
+    )
+
+
+def pick_queued_job(
+    jobs: list[dict], borrower_last_served: dict[int, int]
+) -> dict | None:
+    """Pick the next queued job fairly across borrowers (round-robin, then FIFO)."""
+    if not jobs:
+        return None
+    return min(
+        jobs,
+        key=lambda j: (
+            borrower_last_served.get(j["borrower_id"], 0),
+            j["created"],
+            j["seq"],
+        ),
+    )
 POOL_FILE_END
 cat > "$work/usage.py" <<'POOL_FILE_END'
 """Normalize one provider quota payload into the pool's local quota record.
@@ -2126,20 +2947,26 @@ def _codex(body: dict, now: int) -> dict:
     return _result("codex", used, reset, now, blocked)
 POOL_FILE_END
 cat > "$work/reporter.py" <<'POOL_FILE_END'
-"""coffer: local reporter for Coffer. Python 3.10+ standard library.
+"""coffer: team AI pool CLI and reporter. Python 3.10+ standard library.
 
   coffer pair https://pool.example.com     pair once through your signed-in browser
+  coffer run "PROMPT"                      run a task using spare local or team capacity
+  coffer worker [--once]                   serve pooled tasks on this machine
+  coffer install-worker                    run the pool worker in the background
+  coffer uninstall-worker                  stop the background pool worker
+  coffer profile add|login|list|pledge|remove   manage local multi-account profiles
+  coffer use <name|auto>                   prefer a local profile or auto-select
+  coffer status [--json]                   your offer, headroom and team capacity
   coffer report < usage.json               send one normalized reading
   coffer statusline [--then CMD]           Claude statusLine hook; reports, then runs CMD
   coffer install-statusline                add the hook if you have no statusLine yet
   coffer codex-once [--quiet]              read Codex limits via your Codex CLI and report
   coffer install-codex                     run codex-once every 2 minutes (user timer)
   coffer uninstall-codex                   remove that schedule
-  coffer status [--json]                   your offer and the team counts
   coffer unpair                            revoke this device's token
 
-Only {provider, remaining, reset, blocked} leaves the machine. The token lives in
-$COFFER_CONFIG_DIR or ~/.config/coffer/config.json with mode 600.
+Only {provider, remaining, reset, blocked} leaves the laptop for monitoring.
+The token lives in $COFFER_CONFIG_DIR or ~/.config/coffer/config.json with mode 600.
 """
 
 from __future__ import annotations
@@ -2150,6 +2977,7 @@ import os
 import platform
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2163,6 +2991,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scheduler  # noqa: E402
 from codex_probe import CodexError, find_codex, read_rate_limits  # noqa: E402
+from runner import (  # noqa: E402
+    ProfileStore,
+    RunnerError,
+    apply_patch,
+    capture_patch,
+    find_claude,
+    looks_rate_limited,
+    pack_workspace,
+    run_claude,
+    run_codex,
+    unpack_workspace,
+)
 from usage import parse_usage  # noqa: E402
 
 THROTTLE = 30  # seconds between identical-provider reports from the statusline
@@ -2186,6 +3026,10 @@ def write_private(path: Path, data: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def has_config() -> bool:
+    return (config_dir() / "config.json").exists()
 
 
 def load_config() -> dict:
@@ -2302,10 +3146,19 @@ def cmd_statusline(args) -> int:
     raw = sys.stdin.read()
     summary = "coffer: no reading"
     try:
-        doc = send_reading(raw, quiet=True, throttle=True, timeout=2)
-        if doc:
-            team = doc["team"]
-            summary = f"coffer: {team['with_headroom']['claude']}/{team['pledged']['claude']} ready"
+        rec = parse_usage(raw, int(time.time()))
+        store = ProfileStore()
+        prof_name = args.profile
+        if not prof_name and os.environ.get("CLAUDE_CONFIG_DIR"):
+            prof_name = store.find_by_dir(os.environ["CLAUDE_CONFIG_DIR"])
+        if prof_name:
+            store.record_reading(prof_name, rec)
+            summary = f"coffer: {prof_name} {rec['remaining'] / 100:g}% left"
+        if has_config():
+            doc = send_reading(raw, quiet=True, throttle=True, timeout=2)
+            if doc:
+                team = doc["team"]
+                summary = f"coffer: {team['with_headroom']['claude']}/{team['pledged']['claude']} ready"
     except (ValueError, OSError, SystemExit, KeyError):
         pass  # A status line must never fail because the pool is down.
     if args.then:
@@ -2422,6 +3275,465 @@ def cmd_uninstall_codex(args) -> int:
     return 0
 
 
+def _detect_worker_providers(explicit: str | None) -> list[str]:
+    if explicit:
+        provs = [p.strip() for p in explicit.split(",") if p.strip()]
+        for p in provs:
+            if p not in ("claude", "codex"):
+                raise SystemExit("Provider must be claude or codex.")
+        return list(dict.fromkeys(provs))
+    provs = []
+    try:
+        find_claude()
+        provs.append("claude")
+    except RunnerError:
+        pass
+    try:
+        find_codex()
+        provs.append("codex")
+    except CodexError:
+        pass
+    if not provs:
+        raise SystemExit(
+            "Neither claude nor codex CLI found on PATH. Install at least one first."
+        )
+    return provs
+
+
+def _run_worker_job(
+    job: dict, claude_mode: str, codex_sandbox: str
+) -> dict:
+    workdir = Path(tempfile.mkdtemp(prefix="coffer-job-"))
+    try:
+        has_bundle = bool(job.get("bundle_b64"))
+        if has_bundle:
+            unpack_workspace(job["bundle_b64"], workdir)
+        prov = job["provider"]
+        model = job.get("model")
+        prompt = job["prompt"]
+        if prov == "claude":
+            res = run_claude(
+                prompt, workdir, model=model, permission_mode=claude_mode
+            )
+        else:
+            res = run_codex(
+                prompt, workdir, model=model, sandbox=codex_sandbox, skip_git_check=True
+            )
+        patch = capture_patch(workdir) if has_bundle else ""
+        reading = None
+        if prov == "codex":
+            try:
+                raw = read_rate_limits()
+                rec = parse_usage(raw, int(time.time()))
+                reading = {
+                    k: rec[k] for k in ("provider", "remaining", "reset", "blocked")
+                }
+            except (CodexError, ValueError):
+                pass
+        return {
+            "job_id": job["id"],
+            "exit_code": res["exit_code"],
+            "stdout": res["stdout"],
+            "stderr": res["stderr"],
+            "patch": patch,
+            "reading": reading,
+        }
+    except (RunnerError, OSError, subprocess.SubprocessError) as e:
+        return {
+            "job_id": job["id"],
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "",
+            "patch": "",
+            "error": str(e),
+        }
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def cmd_worker(args) -> int:
+    cfg = load_config()
+    provs = _detect_worker_providers(args.provider)
+    wait_s = args.poll_wait
+    if not args.quiet:
+        print(
+            f"Coffer worker online for {', '.join(provs)} ({cfg['url']}).",
+            flush=True,
+        )
+    while True:
+        status, doc = call(
+            cfg["url"],
+            "/api/worker/claim",
+            {"providers": provs, "wait_s": 0 if args.once else wait_s},
+            cfg["token"],
+            timeout=max(15, wait_s + 10),
+        )
+        if status != 200:
+            if args.once:
+                raise SystemExit(f"Worker claim refused: {doc.get('error')}")
+            print(f"Worker error: {doc.get('error')}", file=sys.stderr, flush=True)
+            time.sleep(3)
+            continue
+        job = doc.get("job")
+        if job:
+            if not args.quiet:
+                print(
+                    f"Running job {job['id']} ({job['provider']})",
+                    flush=True,
+                )
+            payload = _run_worker_job(job, args.claude_mode, args.codex_sandbox)
+            cst, cdoc = call(
+                cfg["url"],
+                "/api/worker/complete",
+                payload,
+                cfg["token"],
+                timeout=30,
+            )
+            if cst != 200:
+                print(
+                    f"Failed to report job {job['id']}: {cdoc.get('error')}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif not args.quiet:
+                print(
+                    f"Finished job {job['id']}: {cdoc.get('status')}",
+                    flush=True,
+                )
+            if args.once:
+                return 0 if payload.get("exit_code", 1) == 0 else 1
+        elif args.once:
+            if not args.quiet:
+                print("No matching queued jobs.")
+            return 0
+
+
+def cmd_install_worker(args) -> int:
+    load_config()
+    provs = _detect_worker_providers(args.provider)
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
+    for key in (
+        "COFFER_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "COFFER_CLAUDE",
+        "COFFER_CODEX",
+    ):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    argv = self_argv() + [
+        "worker",
+        "--quiet",
+        "--provider",
+        ",".join(provs),
+        "--claude-mode",
+        args.claude_mode,
+        "--codex-sandbox",
+        args.codex_sandbox,
+    ]
+    try:
+        print(scheduler.install_worker(argv, env))
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+        scheduler.uninstall_worker()
+        raise SystemExit(f"Could not install worker service: {e}") from None
+    print(f"Pool worker enabled for {', '.join(provs)}. Undo: coffer uninstall-worker")
+    return 0
+
+
+def cmd_uninstall_worker(args) -> int:
+    print(
+        "Removed the pool worker."
+        if scheduler.uninstall_worker()
+        else "No pool worker installed."
+    )
+    return 0
+
+
+def cmd_profile(args) -> int:
+    store = ProfileStore()
+    sub = args.profile_cmd
+    if sub == "add":
+        prof = store.add(
+            args.name,
+            args.provider,
+            pledge=args.pledge,
+            directory=args.dir,
+            launcher_cmd=self_command(),
+        )
+        print(
+            f"Added profile {prof['name']} ({prof['provider']}, {prof['pledge_bp'] // 100}% offered) at {prof['dir']}"
+        )
+        print(f"Sign in once with: coffer profile login {prof['name']}")
+        return 0
+    if sub == "login":
+        return store.login(args.name)
+    if sub == "pledge":
+        prof = store.set_pledge(args.name, args.percent)
+        print(f"{prof['name']}: {prof['pledge_bp'] // 100}% offered")
+        return 0
+    if sub == "remove":
+        store.remove(args.name)
+        print(f"Removed profile {args.name}.")
+        return 0
+    listing = store.list_profiles(refresh=getattr(args, "refresh", False))
+    if getattr(args, "json", False):
+        print(json.dumps(listing, indent=2))
+        return 0
+    if not listing["profiles"]:
+        print("No local profiles configured. Add one with: coffer profile add work --provider claude")
+        return 0
+    for p in listing["profiles"]:
+        mark = "*" if p["default"] else " "
+        r = p["reading"]
+        rem = f"{r['remaining'] / 100:g}% left" if r else "unreported"
+        print(
+            f"{mark} {p['name']} ({p['provider']}): {rem}, "
+            f"offer {p['pledge_bp'] // 100}%, available {p['available_bp'] / 100:g}%"
+        )
+    return 0
+
+
+def cmd_use(args) -> int:
+    store = ProfileStore()
+    selected = store.use(args.name)
+    print(f"Active local profile: {selected or 'auto'}")
+    return 0
+
+
+def _read_prompt(args) -> str:
+    raw = " ".join(args.prompt).strip()
+    if raw == "-":
+        raw = sys.stdin.read().strip()
+    elif not raw and not sys.stdin.isatty():
+        raw = sys.stdin.read().strip()
+    if not raw:
+        raise SystemExit("Provide a prompt: coffer run \"Finish implementing the dashboard\"")
+    return raw
+
+
+def _context_prefix(last_turn: dict) -> str:
+    return (
+        f"[Continuing prior Coffer session from {last_turn.get('provider')} "
+        f"({last_turn.get('profile')}):\n"
+        f"Previous prompt: {last_turn.get('prompt', '')}\n"
+        f"Previous result: {last_turn.get('summary', '')}]\n\n"
+    )
+
+
+def _run_local(args, prompt: str, store: ProfileStore) -> int | None:
+    cwd = Path.cwd()
+    last_turn = store.load_last_turn(cwd) if args.continue_session and not args.session else None
+    tried: set[str] = set()
+    preferred = args.profile
+    while True:
+        if preferred:
+            prof = store.get(preferred)
+            if prof["name"] in tried:
+                return None
+            if args.provider != "auto" and prof["provider"] != args.provider:
+                raise SystemExit(
+                    f"Profile {prof['name']} is {prof['provider']}, not {args.provider}."
+                )
+        else:
+            listing = store.list_profiles(refresh=False)
+            # Exclude profiles we already retried in this run.
+            avail = [
+                p
+                for p in listing["profiles"]
+                if p["name"] not in tried
+                and (args.provider == "auto" or p["provider"] == args.provider)
+                and p["available_bp"] > 0
+            ]
+            if not avail:
+                return None
+            sticky = (
+                last_turn.get("profile")
+                if args.continue_session and last_turn
+                else None
+            )
+            prof = next((p for p in avail if p["name"] == sticky), None)
+            if not prof:
+                prof = store.pick(args.provider, preferred=None)
+            if not prof or prof["name"] in tried:
+                # Pick manually from remaining untried profiles
+                prof = avail[0]
+        tried.add(prof["name"])
+        prov = prof["provider"]
+        pdir = Path(prof["dir"])
+
+        # Build prompt / native resume arguments for this profile.
+        use_prompt = prompt
+        resume_id = args.session
+        use_continue = False
+        if not resume_id and args.continue_session and last_turn:
+            if (
+                last_turn.get("provider") == prov
+                and last_turn.get("profile") == prof["name"]
+                and last_turn.get("session_id")
+            ):
+                resume_id = last_turn["session_id"]
+            else:
+                use_prompt = _context_prefix(last_turn) + prompt
+
+        with store.profile_lock(prof["name"]):
+            if prov == "claude":
+                res = run_claude(
+                    use_prompt,
+                    cwd,
+                    config_dir=pdir,
+                    model=args.model,
+                    session=resume_id,
+                    continue_session=use_continue,
+                    allow_account_switch=bool(resume_id or use_continue),
+                    permission_mode=args.claude_mode,
+                )
+            else:
+                res = run_codex(
+                    use_prompt,
+                    cwd,
+                    codex_home=pdir,
+                    model=args.model,
+                    session=resume_id,
+                    continue_session=use_continue,
+                    sandbox=args.codex_sandbox,
+                    skip_git_check=True,
+                )
+            if looks_rate_limited(res) and not preferred:
+                store.mark_blocked(prof["name"])
+                continue
+            store.mark_served(prof["name"])
+            if prov == "codex":
+                store.refresh_codex(prof["name"])
+            store.save_last_turn(
+                cwd,
+                provider=prov,
+                profile=prof["name"],
+                session_id=res.get("session_id"),
+                prompt=prompt,
+                stdout=res.get("stdout", ""),
+            )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "mode": "local",
+                        "profile": prof["name"],
+                        "provider": prov,
+                        **res,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            if res["stdout"]:
+                print(res["stdout"])
+            if res["stderr"]:
+                print(res["stderr"], file=sys.stderr)
+        return 0 if res["exit_code"] == 0 else res["exit_code"]
+
+
+def _run_remote(args, prompt: str, store: ProfileStore) -> int:
+    cfg = load_config()
+    cwd = Path.cwd()
+    last_turn = store.load_last_turn(cwd) if args.continue_session else None
+    send_prompt = (_context_prefix(last_turn) + prompt) if last_turn else prompt
+    bundle = None if args.no_repo else pack_workspace(cwd)
+    status, doc = call(
+        cfg["url"],
+        "/api/jobs",
+        {
+            "provider": args.provider,
+            "prompt": send_prompt,
+            "model": args.model,
+            "bundle_b64": bundle,
+        },
+        cfg["token"],
+        timeout=30,
+    )
+    if status != 200:
+        raise SystemExit(f"Pool refused job: {doc.get('error')}")
+    job_id = doc["job_id"]
+    if not args.json:
+        print(f"Queued pool job {job_id} ({doc['provider']})...", file=sys.stderr, flush=True)
+    while True:
+        gst, job = call(cfg["url"], f"/api/jobs/{job_id}", token=cfg["token"], timeout=15)
+        if gst != 200:
+            raise SystemExit(f"Failed polling job {job_id}: {job.get('error')}")
+        if job["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(1)
+    patch = job.get("patch") or ""
+    patch_path = None
+    if patch.strip():
+        patch_dir = cwd / ".coffer"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = patch_dir / "last.patch"
+        patch_path.write_text(patch)
+        if args.apply:
+            apply_patch(cwd, patch)
+    store.save_last_turn(
+        cwd,
+        provider=job["provider"],
+        profile=f"team:{job.get('donor') or 'pool'}",
+        session_id=None,
+        prompt=prompt,
+        stdout=job.get("stdout") or "",
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "mode": "remote",
+                    "patch_file": str(patch_path) if patch_path else None,
+                    "applied": bool(args.apply and patch.strip()),
+                    **job,
+                },
+                indent=2,
+            )
+        )
+    else:
+        if job.get("donor"):
+            print(
+                f"Executed via {job['donor']} ({job['provider']}).",
+                file=sys.stderr,
+            )
+        if job.get("stdout"):
+            print(job["stdout"])
+        if job.get("stderr"):
+            print(job["stderr"], file=sys.stderr)
+        if job.get("error"):
+            print(job["error"], file=sys.stderr)
+        if patch.strip():
+            if args.apply:
+                print(f"Applied patch from {patch_path}.", file=sys.stderr)
+            else:
+                print(
+                    f"Changes saved to {patch_path}. Apply with: git apply {patch_path}",
+                    file=sys.stderr,
+                )
+    if job["status"] != "completed":
+        return job.get("exit_code") or 1
+    return 0
+
+
+def cmd_run(args) -> int:
+    prompt = _read_prompt(args)
+    store = ProfileStore()
+    if args.local and args.remote:
+        raise SystemExit("Choose either --local or --remote, not both.")
+    has_local = bool(store.list_profiles(refresh=False)["profiles"])
+    if args.profile or (has_local and not args.remote):
+        code = _run_local(args, prompt, store)
+        if code is not None:
+            return code
+        if args.local or args.profile or not has_config():
+            raise SystemExit(
+                "No local profile has available capacity above its protected floor."
+            )
+    return _run_remote(args, prompt, store)
+
+
 def cmd_status(args) -> int:
     cfg = load_config()
     status, doc = call(cfg["url"], "/api/status", token=cfg["token"])
@@ -2431,10 +3743,14 @@ def cmd_status(args) -> int:
         print(json.dumps(doc, indent=2))
         return 0
     print(f"Signed in as {doc['me']}. {doc['team']['members']} members.")
+    workers = doc["team"].get("workers", {})
+    avail = doc["team"].get("available_bp", {})
     for p, m in doc["mine"].items():
+        w = workers.get(p, 0)
+        av = avail.get(p, 0)
         print(
             f"{p}: you offer {m['pledge_bp'] / 100:g}%; team offering {doc['team']['pledged'][p]}, "
-            f"with capacity now {doc['team']['with_headroom'][p]}"
+            f"with capacity now {doc['team']['with_headroom'][p]} ({av / 100:g}% spare, {w} workers)"
         )
     return 0
 
@@ -2442,6 +3758,8 @@ def cmd_status(args) -> int:
 def cmd_unpair(args) -> int:
     if scheduler.uninstall():
         print("Removed the Codex schedule.")
+    if scheduler.uninstall_worker():
+        print("Removed the pool worker.")
     cfg = load_config()
     status, doc = call(cfg["url"], "/api/device/revoke", {}, cfg["token"])
     (config_dir() / "config.json").unlink()
@@ -2455,26 +3773,95 @@ def cmd_unpair(args) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="coffer", description="Coffer reporter")
+    ap = argparse.ArgumentParser(prog="coffer", description="Coffer AI pool CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pair")
     p.add_argument("url")
     p.add_argument("--name")
     p.set_defaults(fn=cmd_pair)
+
+    p = sub.add_parser("run")
+    p.add_argument("prompt", nargs="*")
+    p.add_argument("--provider", choices=("auto", "claude", "codex"), default="auto")
+    p.add_argument("--profile")
+    p.add_argument("--local", action="store_true")
+    p.add_argument("--remote", action="store_true")
+    p.add_argument("--model")
+    p.add_argument("--session")
+    p.add_argument("-c", "--continue", dest="continue_session", action="store_true")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--no-repo", action="store_true")
+    p.add_argument("--claude-mode", default="acceptEdits")
+    p.add_argument("--codex-sandbox", default="workspace-write")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("worker")
+    p.add_argument("--provider", help="Comma-separated providers: claude,codex")
+    p.add_argument("--claude-mode", default="acceptEdits")
+    p.add_argument("--codex-sandbox", default="workspace-write")
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--poll-wait", type=int, default=5)
+    p.set_defaults(fn=cmd_worker)
+
+    p = sub.add_parser("install-worker")
+    p.add_argument("--provider", help="Comma-separated providers: claude,codex")
+    p.add_argument("--claude-mode", default="acceptEdits")
+    p.add_argument("--codex-sandbox", default="workspace-write")
+    p.set_defaults(fn=cmd_install_worker)
+    sub.add_parser("uninstall-worker").set_defaults(fn=cmd_uninstall_worker)
+
+    p = sub.add_parser("profile")
+    psub = p.add_subparsers(dest="profile_cmd", required=True)
+    pa = psub.add_parser("add")
+    pa.add_argument("name")
+    pa.add_argument("--provider", choices=("claude", "codex"), required=True)
+    pa.add_argument("--pledge", type=int, default=100)
+    pa.add_argument("--dir")
+    pa.set_defaults(fn=cmd_profile)
+    pl = psub.add_parser("login")
+    pl.add_argument("name")
+    pl.set_defaults(fn=cmd_profile)
+    pls = psub.add_parser("list")
+    pls.add_argument("--refresh", action="store_true")
+    pls.add_argument("--json", action="store_true")
+    pls.set_defaults(fn=cmd_profile)
+    pp = psub.add_parser("pledge")
+    pp.add_argument("name")
+    pp.add_argument("percent", type=int)
+    pp.set_defaults(fn=cmd_profile)
+    pr = psub.add_parser("remove")
+    pr.add_argument("name")
+    pr.set_defaults(fn=cmd_profile)
+
+    p = sub.add_parser("profiles")
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_profile, profile_cmd="list")
+
+    p = sub.add_parser("use")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_use)
+
     p = sub.add_parser("report")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_report)
+
     p = sub.add_parser("statusline")
     p.add_argument(
         "--then", help="your existing statusLine command; its output is shown unchanged"
     )
+    p.add_argument("--profile", help="local profile name to update")
     p.set_defaults(fn=cmd_statusline)
     sub.add_parser("install-statusline").set_defaults(fn=cmd_install_statusline)
+
     p = sub.add_parser("codex-once")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_codex_once)
     sub.add_parser("install-codex").set_defaults(fn=cmd_install_codex)
     sub.add_parser("uninstall-codex").set_defaults(fn=cmd_uninstall_codex)
+
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)
@@ -2482,12 +3869,763 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     try:
         return args.fn(args)
+    except RunnerError as e:
+        raise SystemExit(str(e)) from None
     except urllib.error.URLError as e:
         raise SystemExit(f"Pool unreachable: {e.reason}") from None
 
 
 if __name__ == "__main__":
     sys.exit(main())
+POOL_FILE_END
+cat > "$work/runner.py" <<'POOL_FILE_END'
+"""Execution, workspace snapshotting, and multi-profile pool management for Coffer.
+
+Python 3.10+ standard library only. Handles:
+- Packing/unpacking workspace files cleanly for remote worker execution
+- Running Claude Code (`claude -p`) and Codex (`codex exec`) non-interactively
+- Managing isolated local accounts (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) with
+  protected weekly baselines, file locking, and session continuity
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+from allocator import FULL, donor_headroom, pick_donor
+from codex_probe import CodexError, find_codex, read_rate_limits
+from usage import parse_usage
+
+__all__ = [
+    "ProfileStore",
+    "RunnerError",
+    "apply_patch",
+    "capture_patch",
+    "find_claude",
+    "looks_rate_limited",
+    "pack_workspace",
+    "run_claude",
+    "run_codex",
+    "unpack_workspace",
+]
+
+MAX_BUNDLE_BYTES = 4 * 1024 * 1024
+MAX_PATCH_BYTES = 1024 * 1024
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".coffer"}
+
+
+class RunnerError(Exception):
+    pass
+
+
+def looks_rate_limited(res: dict) -> bool:
+    if res.get("exit_code", 0) == 0:
+        return False
+    text = f"{res.get('stdout', '')}\n{res.get('stderr', '')}".lower()
+    needles = (
+        "rate limit",
+        "usage limit",
+        "hit your limit",
+        "limit reached",
+        "quota exceeded",
+        "429",
+    )
+    return any(n in text for n in needles)
+
+
+def find_claude() -> str:
+    """Absolute path of the claude executable from COFFER_CLAUDE or PATH."""
+    explicit = os.environ.get("COFFER_CLAUDE")
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return os.path.abspath(explicit)
+        raise RunnerError(f"COFFER_CLAUDE is not an executable file: {explicit}")
+    found = shutil.which("claude")
+    if not found:
+        raise RunnerError(
+            "Claude Code CLI not found on PATH. Install it and run `claude auth login`."
+        )
+    return os.path.abspath(found)
+
+
+def _git(cwd: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _is_git_repo(cwd: Path) -> bool:
+    try:
+        r = _git(cwd, ["rev-parse", "--is-inside-work-tree"], timeout=5)
+        return r.returncode == 0 and r.stdout.strip() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _workspace_files(cwd: Path) -> list[Path]:
+    if _is_git_repo(cwd):
+        r = subprocess.run(
+            ["git", "ls-files", "-z", "-co", "--exclude-standard"],
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+        )
+        if r.returncode == 0:
+            files = []
+            for raw in r.stdout.split(b"\0"):
+                if not raw:
+                    continue
+                rel = Path(raw.decode("utf-8", errors="surrogateescape"))
+                if any(part in SKIP_DIRS for part in rel.parts):
+                    continue
+                full = cwd / rel
+                if full.is_file() and not full.is_symlink():
+                    files.append(rel)
+            return files
+    files = []
+    for root, dirs, names in os.walk(cwd):
+        dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]
+        for name in sorted(names):
+            full = Path(root) / name
+            if full.is_file() and not full.is_symlink():
+                files.append(full.relative_to(cwd))
+    return files
+
+
+def pack_workspace(cwd: Path, max_bytes: int = MAX_BUNDLE_BYTES) -> str:
+    """Pack workspace files (excluding .git and ignored files) as base64 tar.gz."""
+    cwd = cwd.resolve()
+    files = _workspace_files(cwd)
+    buf = io.BytesIO()
+    total = 0
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel in files:
+            full = cwd / rel
+            try:
+                st = full.stat()
+            except OSError:
+                continue
+            total += st.st_size
+            if total > max_bytes * 2:
+                raise RunnerError(
+                    f"Workspace exceeds size limit ({max_bytes // (1024 * 1024)} MiB). Use --no-repo."
+                )
+            tf.add(full, arcname=rel.as_posix(), recursive=False)
+    raw = buf.getvalue()
+    if len(raw) > max_bytes:
+        raise RunnerError(
+            f"Compressed workspace exceeds {max_bytes // (1024 * 1024)} MiB. Use --no-repo."
+        )
+    return base64.b64encode(raw).decode("ascii")
+
+
+def unpack_workspace(bundle_b64: str, dest: Path) -> None:
+    """Safely unpack regular files into dest and initialize a clean git baseline."""
+    dest = dest.resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    raw = base64.b64decode(bundle_b64.encode("ascii"), validate=True)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue  # ignore directories/symlinks/special files
+            rel = Path(member.name)
+            if (
+                rel.is_absolute()
+                or ".." in rel.parts
+                or any("\x00" in p for p in rel.parts)
+            ):
+                raise RunnerError("Unsafe path in workspace bundle")
+            target = (dest / rel).resolve()
+            if dest not in target.parents and target != dest:
+                raise RunnerError("Path escape in workspace bundle")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src_f = tf.extractfile(member)
+            if src_f is None:
+                continue
+            with src_f, open(target, "wb") as out_f:
+                shutil.copyfileobj(src_f, out_f)
+            os.chmod(target, 0o755 if (member.mode & 0o111) else 0o644)
+    _git(dest, ["init", "-q"])
+    _git(dest, ["config", "user.email", "coffer@local"])
+    _git(dest, ["config", "user.name", "coffer"])
+    _git(dest, ["add", "-A"])
+    _git(dest, ["commit", "-q", "-m", "coffer baseline", "--allow-empty"])
+
+
+def capture_patch(workdir: Path, max_bytes: int = MAX_PATCH_BYTES) -> str:
+    """Return a unified git diff (including new files) inside workdir."""
+    if not _is_git_repo(workdir):
+        return ""
+    _git(workdir, ["add", "-N", "."])
+    r = subprocess.run(
+        ["git", "diff", "--binary"],
+        cwd=str(workdir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+    )
+    if r.returncode != 0:
+        return ""
+    text = r.stdout.decode("utf-8", errors="replace")
+    if len(text) > max_bytes:
+        return text[:max_bytes]
+    return text
+
+
+def apply_patch(cwd: Path, patch: str) -> None:
+    """Apply a unified git diff to cwd."""
+    if not patch.strip():
+        return
+    if _is_git_repo(cwd):
+        r = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=str(cwd),
+            input=patch.encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+        )
+        if r.returncode != 0:
+            raise RunnerError(
+                f"git apply failed: {r.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        return
+    # Non-git directory fallback: git apply works outside a repo with no --index.
+    r = subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        cwd=str(cwd),
+        input=patch.encode("utf-8"),
+        capture_output=True,
+        timeout=30,
+    )
+    if r.returncode != 0:
+        raise RunnerError(
+            f"Patch apply failed: {r.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+
+
+def run_claude(
+    prompt: str,
+    cwd: Path,
+    *,
+    config_dir: Path | None = None,
+    model: str | None = None,
+    session: str | None = None,
+    continue_session: bool = False,
+    allow_account_switch: bool = False,
+    permission_mode: str = "acceptEdits",
+    timeout: int = 600,
+) -> dict:
+    """Run Claude Code non-interactively and return normalized result."""
+    exe = find_claude()
+    cmd = [exe, "-p", prompt, "--output-format", "json"]
+    if permission_mode:
+        cmd.extend(["--permission-mode", permission_mode])
+    if model:
+        cmd.extend(["--model", model])
+    if session:
+        cmd.extend(["--resume", session])
+    elif continue_session:
+        cmd.append("--continue")
+    if allow_account_switch or session or continue_session:
+        cmd.append("--allow-account-switch")
+    env = os.environ.copy()
+    if config_dir is not None:
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    raw_out = proc.stdout.strip()
+    text = raw_out
+    session_id = None
+    is_error = proc.returncode != 0
+    if raw_out:
+        try:
+            doc = json.loads(raw_out)
+            if isinstance(doc, dict):
+                if isinstance(doc.get("result"), str):
+                    text = doc["result"]
+                session_id = doc.get("session_id")
+                if doc.get("is_error") is True:
+                    is_error = True
+        except ValueError:
+            pass
+    return {
+        "exit_code": 1 if is_error and proc.returncode == 0 else proc.returncode,
+        "stdout": text,
+        "stderr": proc.stderr.strip(),
+        "session_id": session_id,
+    }
+
+
+def run_codex(
+    prompt: str,
+    cwd: Path,
+    *,
+    codex_home: Path | None = None,
+    model: str | None = None,
+    session: str | None = None,
+    continue_session: bool = False,
+    sandbox: str = "workspace-write",
+    skip_git_check: bool = True,
+    timeout: int = 600,
+) -> dict:
+    """Run Codex non-interactively and return normalized result."""
+    try:
+        exe = find_codex()
+    except CodexError as e:
+        raise RunnerError(str(e)) from None
+    if session or continue_session:
+        cmd = [exe, "exec", "resume", "--json"]
+        if skip_git_check:
+            cmd.append("--skip-git-repo-check")
+        if model:
+            cmd.extend(["-m", model])
+        if session:
+            cmd.append(session)
+        else:
+            cmd.append("--last")
+        cmd.append(prompt)
+    else:
+        cmd = [exe, "exec", "--json", "-s", sandbox, "-C", str(cwd)]
+        if skip_git_check:
+            cmd.append("--skip-git-repo-check")
+        if model:
+            cmd.extend(["-m", model])
+        cmd.append(prompt)
+    env = os.environ.copy()
+    if codex_home is not None:
+        env["CODEX_HOME"] = str(codex_home)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    thread_id = None
+    messages = []
+    errors = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "thread.started" and isinstance(ev.get("thread_id"), str):
+            thread_id = ev["thread_id"]
+        elif ev.get("type") == "item.completed":
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    messages.append(txt)
+        elif ev.get("type") in ("error", "turn.failed"):
+            msg = ev.get("message") or (ev.get("error") or {}).get("message")
+            if isinstance(msg, str):
+                errors.append(msg)
+    text = "\n\n".join(messages).strip() if messages else proc.stdout.strip()
+    stderr = proc.stderr.strip()
+    if errors and not stderr:
+        stderr = "\n".join(errors)
+    return {
+        "exit_code": proc.returncode,
+        "stdout": text,
+        "stderr": stderr,
+        "session_id": thread_id,
+    }
+
+
+def _write_private(path: Path, data: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+class ProfileStore:
+    """Manages isolated local Claude Code / Codex profiles on one machine."""
+
+    def __init__(self, root: Path | None = None):
+        if root is None:
+            env_dir = os.environ.get("COFFER_PROFILES_DIR")
+            if env_dir:
+                root = Path(env_dir)
+            else:
+                share = os.environ.get("XDG_DATA_HOME") or str(
+                    Path.home() / ".local" / "share"
+                )
+                root = Path(share) / "coffer" / "profiles"
+        self.root = root
+        self.db_path = self.root / "profiles.json"
+        self.lock_dir = self.root / ".locks"
+        self.history_dir = self.root / ".history"
+
+    def _load(self) -> dict:
+        try:
+            doc = json.loads(self.db_path.read_text())
+            if isinstance(doc, dict) and isinstance(doc.get("profiles"), dict):
+                doc.setdefault("default", None)
+                return doc
+        except (FileNotFoundError, ValueError):
+            pass
+        return {"default": None, "profiles": {}}
+
+    def _save(self, doc: dict) -> None:
+        _write_private(self.db_path, json.dumps(doc, indent=2) + "\n")
+
+    @contextlib.contextmanager
+    def _meta_lock(self):
+        self.lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(self.lock_dir / "meta.lock", "a+") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+    @contextlib.contextmanager
+    def profile_lock(self, name: str):
+        """Serialize concurrent executions using the same local profile."""
+        self.lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(self.lock_dir / f"{name}.lock", "a+") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+    def add(
+        self,
+        name: str,
+        provider: str,
+        *,
+        pledge: int = 100,
+        directory: str | None = None,
+        launcher_cmd: str | None = None,
+    ) -> dict:
+        if provider not in ("claude", "codex"):
+            raise RunnerError("provider must be claude or codex")
+        if not name or not all(c.isalnum() or c in "._-" for c in name):
+            raise RunnerError("profile name must use letters, digits, ., _ or -")
+        if not 0 <= pledge <= 100:
+            raise RunnerError("pledge must be 0-100")
+        pdir = (
+            Path(directory).expanduser().resolve()
+            if directory
+            else (self.root / provider / name).resolve()
+        )
+        pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if provider == "claude" and launcher_cmd:
+            self._install_claude_statusline(pdir, name, launcher_cmd)
+        with self._meta_lock():
+            doc = self._load()
+            if name in doc["profiles"]:
+                raise RunnerError(f"Profile '{name}' already exists")
+            doc["profiles"][name] = {
+                "provider": provider,
+                "dir": str(pdir),
+                "pledge_bp": pledge * 100,
+                "last_served": 0,
+                "quiet_until": 0,
+                "reading": None,
+            }
+            self._save(doc)
+        return {"name": name, **doc["profiles"][name]}
+
+    @staticmethod
+    def _install_claude_statusline(pdir: Path, name: str, launcher_cmd: str) -> None:
+        settings_path = pdir / "settings.json"
+        try:
+            sdoc = json.loads(settings_path.read_text())
+        except (FileNotFoundError, ValueError):
+            sdoc = {}
+        if not isinstance(sdoc, dict):
+            return
+        if not sdoc.get("statusLine"):
+            sdoc["statusLine"] = {
+                "type": "command",
+                "command": f"{launcher_cmd} statusline --profile {name}",
+            }
+            _write_private(settings_path, json.dumps(sdoc, indent=2) + "\n")
+
+    def get(self, name: str) -> dict:
+        doc = self._load()
+        entry = doc["profiles"].get(name)
+        if not entry:
+            raise RunnerError(f"Unknown profile '{name}'")
+        return {"name": name, **entry}
+
+    def remove(self, name: str) -> None:
+        with self._meta_lock():
+            doc = self._load()
+            if name not in doc["profiles"]:
+                raise RunnerError(f"Unknown profile '{name}'")
+            del doc["profiles"][name]
+            if doc.get("default") == name:
+                doc["default"] = None
+            self._save(doc)
+
+    def set_pledge(self, name: str, percent: int) -> dict:
+        if not 0 <= percent <= 100:
+            raise RunnerError("pledge must be 0-100")
+        with self._meta_lock():
+            doc = self._load()
+            if name not in doc["profiles"]:
+                raise RunnerError(f"Unknown profile '{name}'")
+            doc["profiles"][name]["pledge_bp"] = percent * 100
+            self._save(doc)
+            return {"name": name, **doc["profiles"][name]}
+
+    def use(self, name: str) -> str | None:
+        with self._meta_lock():
+            doc = self._load()
+            if name == "auto":
+                doc["default"] = None
+            else:
+                if name not in doc["profiles"]:
+                    raise RunnerError(f"Unknown profile '{name}'")
+                doc["default"] = name
+            self._save(doc)
+            return doc["default"]
+
+    def login(self, name: str) -> int:
+        prof = self.get(name)
+        env = os.environ.copy()
+        if prof["provider"] == "claude":
+            exe = find_claude()
+            env["CLAUDE_CONFIG_DIR"] = prof["dir"]
+            cmd = [exe, "auth", "login"]
+        else:
+            try:
+                exe = find_codex()
+            except CodexError as e:
+                raise RunnerError(str(e)) from None
+            env["CODEX_HOME"] = prof["dir"]
+            cmd = [exe, "login"]
+        return subprocess.run(cmd, env=env).returncode
+
+    def record_reading(self, name: str, record: dict, *, attributed: bool = False) -> None:
+        now = int(time.time())
+        with self._meta_lock():
+            doc = self._load()
+            entry = doc["profiles"].get(name)
+            if not entry:
+                return
+            if entry["provider"] != record["provider"]:
+                return
+            prev = entry.get("reading")
+            if prev and prev.get("reset") == record["reset"]:
+                if not attributed and record["remaining"] < prev.get("remaining", FULL):
+                    entry["quiet_until"] = now + 60
+            else:
+                entry["quiet_until"] = 0
+            entry["reading"] = {
+                "remaining": record["remaining"],
+                "reset": record["reset"],
+                "observed": now,
+                "blocked": bool(record["blocked"]),
+            }
+            self._save(doc)
+
+    def find_by_dir(self, path: str) -> str | None:
+        resolved = str(Path(path).expanduser().resolve())
+        doc = self._load()
+        for name, entry in doc["profiles"].items():
+            if str(Path(entry["dir"]).resolve()) == resolved:
+                return name
+        return None
+
+    def refresh_codex(self, name: str) -> dict | None:
+        prof = self.get(name)
+        if prof["provider"] != "codex":
+            return prof.get("reading")
+        old = os.environ.get("CODEX_HOME")
+        os.environ["CODEX_HOME"] = prof["dir"]
+        try:
+            raw = read_rate_limits()
+        except CodexError:
+            return prof.get("reading")
+        finally:
+            if old is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = old
+        rec = parse_usage(raw, int(time.time()))
+        self.record_reading(name, rec)
+        return rec
+
+    def list_profiles(self, *, refresh: bool = False) -> dict:
+        now = int(time.time())
+        doc = self._load()
+        if refresh:
+            for name, entry in list(doc["profiles"].items()):
+                if entry["provider"] == "codex":
+                    self.refresh_codex(name)
+            doc = self._load()
+        items = []
+        for name, entry in sorted(doc["profiles"].items()):
+            r = entry.get("reading") or {}
+            pledge_bp = entry.get("pledge_bp", 0)
+            # If no reading has been observed yet for a local profile, treat it as
+            # optimistically having its pledge available until a reading arrives.
+            if r:
+                avail = donor_headroom(
+                    pledge_bp=pledge_bp,
+                    remaining=r.get("remaining"),
+                    reset=r.get("reset"),
+                    observed=r.get("observed"),
+                    blocked=bool(r.get("blocked")),
+                    quiet_until=entry.get("quiet_until", 0),
+                    reserved_bp=0,
+                    active_leases=0,
+                    now=now,
+                    fresh_ttl=7 * 86400,  # local profiles retain last known reading in window
+                )
+            else:
+                avail = pledge_bp
+            items.append(
+                {
+                    "name": name,
+                    "provider": entry["provider"],
+                    "dir": entry["dir"],
+                    "pledge_bp": pledge_bp,
+                    "available_bp": avail,
+                    "default": doc.get("default") == name,
+                    "last_served": entry.get("last_served", 0),
+                    "reading": entry.get("reading"),
+                }
+            )
+        return {"default": doc.get("default"), "profiles": items}
+
+    def pick(self, provider: str = "auto", preferred: str | None = None) -> dict | None:
+        listing = self.list_profiles(refresh=False)
+        items = listing["profiles"]
+        if provider in ("claude", "codex"):
+            items = [p for p in items if p["provider"] == provider]
+        target = preferred or listing.get("default")
+        if target:
+            for p in items:
+                if p["name"] == target and p["available_bp"] > 0:
+                    return p
+        cands = [
+            {
+                "name": p["name"],
+                "user_id": 0,
+                "provider": p["provider"],
+                "dir": p["dir"],
+                "pledge_bp": p["pledge_bp"],
+                "available_bp": p["available_bp"],
+                "last_served": p["last_served"],
+            }
+            for p in items
+        ]
+        return pick_donor(cands, min_bp=1)
+
+    def mark_blocked(self, name: str, cooldown: int = 300) -> None:
+        now = int(time.time())
+        with self._meta_lock():
+            doc = self._load()
+            entry = doc["profiles"].get(name)
+            if not entry:
+                return
+            r = entry.get("reading") or {
+                "remaining": 0,
+                "reset": now + cooldown,
+                "observed": now,
+                "blocked": True,
+            }
+            r["blocked"] = True
+            r["observed"] = now
+            if r.get("reset", 0) <= now:
+                r["reset"] = now + cooldown
+            entry["reading"] = r
+            entry["quiet_until"] = now + cooldown
+            self._save(doc)
+
+    def mark_served(self, name: str) -> None:
+        with self._meta_lock():
+            doc = self._load()
+            if name in doc["profiles"]:
+                doc["profiles"][name]["last_served"] = int(time.time())
+                self._save(doc)
+
+    # Workspace continuation history for cross-profile / cross-provider --continue
+
+    def _history_file(self, cwd: Path) -> Path:
+        key = hashlib.sha256(str(cwd.resolve()).encode()).hexdigest()[:16]
+        return self.history_dir / f"{key}.json"
+
+    def load_last_turn(self, cwd: Path) -> dict | None:
+        try:
+            doc = json.loads(self._history_file(cwd).read_text())
+            if isinstance(doc, dict):
+                return doc
+        except (FileNotFoundError, ValueError):
+            pass
+        return None
+
+    def save_last_turn(
+        self,
+        cwd: Path,
+        *,
+        provider: str,
+        profile: str,
+        session_id: str | None,
+        prompt: str,
+        stdout: str,
+    ) -> None:
+        self.history_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        summary = stdout[:2000]
+        _write_private(
+            self._history_file(cwd),
+            json.dumps(
+                {
+                    "provider": provider,
+                    "profile": profile,
+                    "session_id": session_id,
+                    "prompt": prompt[:1000],
+                    "summary": summary,
+                    "at": int(time.time()),
+                },
+                indent=2,
+            ),
+        )
 POOL_FILE_END
 cat > "$work/codex_probe.py" <<'POOL_FILE_END'
 """Read Codex rate limits through the signed-in user's own Codex CLI.
@@ -2663,11 +4801,21 @@ import subprocess
 import sys
 from pathlib import Path
 
-__all__ = ["install", "uninstall", "unit_paths", "INTERVAL"]
+__all__ = [
+    "install",
+    "uninstall",
+    "unit_paths",
+    "install_worker",
+    "uninstall_worker",
+    "worker_unit_paths",
+    "INTERVAL",
+]
 
 INTERVAL = 120  # seconds
 NAME = "coffer-codex"
 LABEL = "com.coffer.codex"
+WORKER_NAME = "coffer-worker"
+WORKER_LABEL = "com.coffer.worker"
 
 
 def _platform(plat: str | None) -> str:
@@ -2775,6 +4923,88 @@ def uninstall(plat: str | None = None) -> bool:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             _run(["systemctl", "--user", "daemon-reload"])
     return True
+
+
+def worker_unit_paths(plat: str | None = None) -> list[Path]:
+    if _platform(plat) == "linux":
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        return [Path(base) / "systemd" / "user" / f"{WORKER_NAME}.service"]
+    return [Path.home() / "Library" / "LaunchAgents" / f"{WORKER_LABEL}.plist"]
+
+
+def install_worker(
+    argv: list[str], env: dict[str, str], plat: str | None = None
+) -> str:
+    """Write and start the background pool worker service."""
+    plat = _platform(plat)
+    paths = worker_unit_paths(plat)
+    paths[0].parent.mkdir(parents=True, exist_ok=True)
+    if plat == "linux":
+        envlines = "".join(
+            f"Environment={_systemd_quote(f'{k}={v}')}\n"
+            for k, v in sorted(env.items())
+        )
+        paths[0].write_text(
+            "[Unit]\nDescription=Coffer pool execution worker\n"
+            "After=network-online.target\n\n[Service]\n"
+            "Type=simple\n"
+            f"{envlines}"
+            f"ExecStart={' '.join(_systemd_quote(a) for a in argv)}\n"
+            "Restart=always\nRestartSec=5\n\n"
+            "[Install]\nWantedBy=default.target\n"
+        )
+        for cmd in (
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", f"{WORKER_NAME}.service"],
+        ):
+            r = _run(cmd)
+            if r.returncode != 0:
+                raise RuntimeError(f"{' '.join(cmd)} failed (exit {r.returncode}).")
+        return f"Installed systemd user service {WORKER_NAME}.service ({paths[0]})."
+    with open(paths[0], "wb") as f:
+        plistlib.dump(
+            {
+                "Label": WORKER_LABEL,
+                "ProgramArguments": list(argv),
+                "EnvironmentVariables": dict(env),
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "ProcessType": "Background",
+                "StandardOutPath": "/dev/null",
+                "StandardErrorPath": "/dev/null",
+            },
+            f,
+        )
+    domain = f"gui/{os.getuid()}"
+    _run(["launchctl", "bootout", f"{domain}/{WORKER_LABEL}"])
+    r = _run(["launchctl", "bootstrap", domain, str(paths[0])])
+    if r.returncode != 0:
+        raise RuntimeError(f"launchctl bootstrap failed (exit {r.returncode}).")
+    return f"Installed LaunchAgent {WORKER_LABEL} ({paths[0]})."
+
+
+def uninstall_worker(plat: str | None = None) -> bool:
+    """Stop and remove the background worker service."""
+    try:
+        plat = _platform(plat)
+    except RuntimeError:
+        return False
+    paths = worker_unit_paths(plat)
+    if not any(p.exists() for p in paths):
+        return False
+    try:
+        if plat == "linux":
+            _run(["systemctl", "--user", "disable", "--now", f"{WORKER_NAME}.service"])
+        else:
+            _run(["launchctl", "bootout", f"gui/{os.getuid()}/{WORKER_LABEL}"])
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for p in paths:
+        p.unlink(missing_ok=True)
+    if plat == "linux":
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            _run(["systemctl", "--user", "daemon-reload"])
+    return True
 POOL_FILE_END
 cat > "$work/web/index.html" <<'POOL_FILE_END'
 <!doctype html>
@@ -2805,9 +5035,12 @@ cat > "$work/web/index.html" <<'POOL_FILE_END'
 <div class="amount"><output for="percent" id="value">0</output> for the team</div>
 <div class="track"><div id="bars"></div><input type="range" id="percent" value="0" min="0" max="100"></div>
 <div class="scale"><span>0%</span><span>100%</span></div>
-<footer><div><div id="reading"></div><small id="note" role="status">Monitoring only</small></div><button id="save">Save</button></footer>
+<footer><div><div id="reading"></div><small id="note" role="status">Pool ready</small></div><button id="save">Save</button></footer>
 </form>
-<div class="line bottom"><span id="team"></span><span><button class="link" id="admin-toggle" aria-expanded="false" aria-controls="admin" hidden>Admin</button><button class="link" id="toggle" aria-expanded="false" aria-controls="reporters">Devices</button></span></div>
+<div class="line bottom"><span id="team"></span><span><button class="link" id="activity-toggle" aria-expanded="false" aria-controls="activity" hidden>Activity</button><button class="link" id="admin-toggle" aria-expanded="false" aria-controls="admin" hidden>Admin</button><button class="link" id="toggle" aria-expanded="false" aria-controls="reporters">Devices</button></span></div>
+<section id="activity" hidden>
+<div id="jobs"></div>
+</section>
 <section id="reporters" hidden>
 <form id="pair"><label for="code">Code from your terminal</label>
 <div class="line"><input id="code" autocomplete="off" maxlength="9" placeholder="ABCD-EFGH" required><button>Approve</button></div></form>
@@ -2851,8 +5084,16 @@ function draw(){
   const dirty=pct!==row.pledge_bp/100;
   $("save").disabled=!dirty||pending;
   $("save").textContent=dirty?"Save":pct?"Saved":"Off";
-  $("note").textContent=(dirty?"Unsaved · ":row.available_bp?row.available_bp/100+"% estimated · ":"")+"Monitoring only";
-  $("team").textContent=data.team.with_headroom[p]+" of "+data.team.members+" members with capacity";
+  const workers=(data.team.workers||{})[p]||0;
+  const spare=((data.team.available_bp||{})[p]||0)/100;
+  const parts=[];
+  if(dirty)parts.push("Unsaved");
+  else if(row.paused)parts.push("Paused");
+  else if(row.reserved_bp)parts.push((row.reserved_bp/100)+"% in flight");
+  else if(row.available_bp)parts.push((row.available_bp/100)+"% available");
+  parts.push(workers+" worker"+(workers===1?"":"s"));
+  $("note").textContent=parts.join(" · ");
+  $("team").textContent=data.team.with_headroom[p]+" of "+data.team.members+" ready · "+spare+"% spare";
 }
 function expand(show){
   $("reporters").hidden=!show;
@@ -2873,14 +5114,19 @@ async function load(){
   if(!doc.signed_in || (data && data.me!==doc.me)){
     data=null; csrf="";
     for(const key of Object.keys(drafts))delete drafts[key];
-    $("admin").hidden=$("newlink").hidden=true;
+    $("admin").hidden=$("newlink").hidden=$("activity").hidden=true;
     $("link").value="";
     $("invites").replaceChildren();
     $("users").replaceChildren();
+    $("jobs").replaceChildren();
     if(!doc.signed_in)return;
   }
   $("admin-toggle").hidden=!doc.admin;
   if(doc.admin)drawAdmin(doc.admin);
+  const jobs=doc.recent_jobs||[];
+  $("activity-toggle").hidden=!jobs.length;
+  if(!jobs.length)$("activity").hidden=true;
+  drawJobs(jobs);
   if(!data)expand(location.pathname==="/pair"||sessionStorage.getItem("pair")==="yes");
   data=doc;
   csrf=doc.csrf;
@@ -2913,6 +5159,15 @@ function row(text,buttons){
   return line;
 }
 const day=t=>new Date(t*1000).toLocaleString([], {dateStyle:"medium",timeStyle:"short"});
+function drawJobs(jobs){
+  $("jobs").replaceChildren(...jobs.map(j=>{
+    const l=row(j.donor?j.borrower+" ← "+j.donor:j.borrower,[]);
+    const s=document.createElement("small");
+    s.textContent=[j.provider,j.status].join(" · ");
+    l.append(s);
+    return l;
+  }));
+}
 function showLink(doc,what){
   $("link").value=doc.url;
   $("newlink").hidden=false;
@@ -2928,6 +5183,7 @@ function drawAdmin(admin){
     return row(u.username+(u.admin?" · admin":"")+(u.disabled?" · disabled":""),buttons);
   }));
 }
+$("activity-toggle").onclick=()=>{const show=$("activity").hidden;$("activity").hidden=!show;$("activity-toggle").setAttribute("aria-expanded",String(show))};
 $("admin-toggle").onclick=()=>{const show=$("admin").hidden;$("admin").hidden=!show;$("admin-toggle").setAttribute("aria-expanded",String(show))};
 $("invite").onclick=()=>act(async()=>showLink(await post("/api/admin/invite",{}),"Invite"));
 $("copy").onclick=async()=>{
@@ -3018,6 +5274,7 @@ button:disabled{opacity:.55;cursor:default}
 .stack input,#link{display:block;padding:14px;width:100%;min-width:0;border-radius:10px;border:1px solid #d4dce9;font:16px monospace}
 .stack button{margin-top:20px}.stack small{display:block;margin-top:14px}
 #admin{font:14px Arial,sans-serif}#admin .line{padding:4px 0}#newlink{margin:10px 0}
+#activity{font:14px Arial,sans-serif}#activity .line{padding:4px 0}
 POOL_FILE_END
 cat > "$work/web/join.html" <<'POOL_FILE_END'
 <!doctype html>

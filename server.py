@@ -52,13 +52,28 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-FULL = 10000
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from allocator import (  # noqa: E402
+    DEFAULT_RESERVE_BP,
+    FRESH,
+    FULL,
+    LEASE_TTL,
+    QUIET_TTL,
+    WORKER_TTL,
+    donor_headroom,
+    exhaustion_fraction,
+    pick_donor,
+    pick_queued_job,
+)
 PROVIDERS = ("claude", "codex")
-FRESH = 300  # a reading older than this is ignored
 SESSION_TTL = 12 * 3600
 STATE_TTL = 600
 PAIR_TTL = 600
 MAX_BODY = 16 * 1024
+MAX_JOB_BODY = 8 * 1024 * 1024
+MAX_PROMPT = 128 * 1024
+MAX_OUTPUT = 1024 * 1024
+CLAIM_GRACE = 2
 SESSION_COOKIE = "__Host-coffer_session"
 STATE_COOKIE = "__Host-coffer_state"
 SETUP_COOKIE = "__Host-coffer_setup"
@@ -88,6 +103,22 @@ CREATE TABLE IF NOT EXISTS pairings (token_hash TEXT PRIMARY KEY, user_code TEXT
 CREATE TABLE IF NOT EXISTS devices (token_hash TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL,
   user_id INTEGER NOT NULL, name TEXT NOT NULL, scope TEXT NOT NULL,
   created INTEGER NOT NULL, last_used INTEGER);
+CREATE TABLE IF NOT EXISTS donor_state (user_id INTEGER NOT NULL, provider TEXT NOT NULL,
+  quiet_until INTEGER NOT NULL DEFAULT 0, last_served INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, provider));
+CREATE TABLE IF NOT EXISTS borrower_state (user_id INTEGER PRIMARY KEY,
+  last_served INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS leases (id TEXT PRIMARY KEY, donor_id INTEGER NOT NULL,
+  borrower_id INTEGER NOT NULL, provider TEXT NOT NULL, reserve_bp INTEGER NOT NULL,
+  status TEXT NOT NULL, job_id TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+  settled_at INTEGER, actual_bp INTEGER);
+CREATE TABLE IF NOT EXISTS workers (device_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+  providers TEXT NOT NULL, status TEXT NOT NULL, active_job_id TEXT, last_seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, seq INTEGER NOT NULL,
+  borrower_id INTEGER NOT NULL, donor_id INTEGER, worker_device_id TEXT, lease_id TEXT,
+  provider TEXT NOT NULL, model TEXT, prompt TEXT NOT NULL, mode TEXT NOT NULL,
+  status TEXT NOT NULL, bundle_b64 TEXT, stdout TEXT, stderr TEXT, patch TEXT,
+  exit_code INTEGER, error TEXT, created INTEGER NOT NULL, started INTEGER, finished INTEGER);
 """
 
 
@@ -572,7 +603,7 @@ class App:
         if not auth_header or not auth_header.startswith("Bearer "):
             raise HTTPError(401, "missing token")
         rows = self.s.q(
-            "SELECT d.token_hash, d.user_id, d.scope, u.github_id, u.login FROM devices d "
+            "SELECT d.token_hash, d.user_id, d.scope, u.github_id, u.login, d.id FROM devices d "
             "JOIN users u ON u.id = d.user_id WHERE d.token_hash = ?",
             (digest(auth_header[7:].strip()),),
         )
@@ -586,7 +617,12 @@ class App:
             "UPDATE devices SET last_used = ? WHERE token_hash = ?",
             (self.now(), rows[0][0]),
         )
-        return {"user_id": rows[0][1], "login": rows[0][4], "token_hash": rows[0][0]}
+        return {
+            "user_id": rows[0][1],
+            "login": rows[0][4],
+            "token_hash": rows[0][0],
+            "device_id": rows[0][5],
+        }
 
     def begin_login(self):
         if self.org is not None and self.c.app is None:
@@ -799,6 +835,7 @@ class App:
         """End every session, device and reset link for one account."""
         db.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
         db.execute("DELETE FROM devices WHERE user_id = ?", (uid,))
+        db.execute("DELETE FROM workers WHERE user_id = ?", (uid,))
         db.execute("DELETE FROM links WHERE user_id = ?", (uid,))
 
     def admin_view(self) -> dict:
@@ -1007,69 +1044,184 @@ class App:
             self.c.load_app()
         return self.install_url()
 
-    # Pool data
+    # Pool data & allocation
 
-    def status(self, user_id: int, with_devices: bool) -> dict:
-        now = self.now()
+    def _active_member_map(self) -> dict[int, str]:
         if self.c.local:
-            members = self.s.q(
-                "SELECT u.id, u.login FROM users u JOIN accounts a ON a.user_id = u.id "
-                "WHERE a.disabled = 0"
-            )
-        else:
-            allowed = self.members()
-            members = [
-                (uid, login)
-                for uid, login, gid in self.s.q(
-                    "SELECT id, login, github_id FROM users"
+            return dict(
+                self.s.q(
+                    "SELECT u.id, u.login FROM users u JOIN accounts a ON a.user_id = u.id "
+                    "WHERE a.disabled = 0"
                 )
-                if gid in allowed
-            ]
-        ids = {m[0] for m in members}
+            )
+        allowed = self.members()
+        return {
+            uid: login
+            for uid, login, gid in self.s.q("SELECT id, login, github_id FROM users")
+            if gid in allowed
+        }
+
+    def _sweep_expired(self, db, now: int) -> None:
+        db.execute(
+            "UPDATE leases SET status = 'released', settled_at = ? "
+            "WHERE status = 'active' AND expires <= ?",
+            (now, now),
+        )
+        db.execute(
+            "UPDATE workers SET status = 'offline', active_job_id = NULL "
+            "WHERE status != 'offline' AND last_seen <= ?",
+            (now - WORKER_TTL,),
+        )
+
+    def _candidates(
+        self,
+        db,
+        member_map: dict[int, str],
+        now: int,
+        provider: str | None = None,
+    ) -> list[dict]:
+        self._sweep_expired(db, now)
+        lease_rows = db.execute(
+            "SELECT donor_id, provider, COUNT(*), COALESCE(SUM(reserve_bp), 0) "
+            "FROM leases WHERE status = 'active' AND expires > ? GROUP BY donor_id, provider",
+            (now,),
+        ).fetchall()
+        leases = {(r[0], r[1]): (r[2], r[3]) for r in lease_rows}
+        sql = (
+            "SELECT p.user_id, p.provider, p.pledge_bp, r.remaining, r.reset, r.observed, "
+            "r.blocked, COALESCE(ds.quiet_until, 0), COALESCE(ds.last_served, 0) "
+            "FROM pledges p "
+            "LEFT JOIN readings r ON r.user_id = p.user_id AND r.provider = p.provider "
+            "LEFT JOIN donor_state ds ON ds.user_id = p.user_id AND ds.provider = p.provider"
+        )
+        params: tuple = ()
+        if provider in PROVIDERS:
+            sql += " WHERE p.provider = ?"
+            params = (provider,)
+        out = []
+        for (
+            uid,
+            prov,
+            pledge_bp,
+            remaining,
+            reset,
+            observed,
+            blocked,
+            quiet_until,
+            last_served,
+        ) in db.execute(sql, params):
+            if uid not in member_map:
+                continue
+            active_cnt, reserved_bp = leases.get((uid, prov), (0, 0))
+            avail = donor_headroom(
+                pledge_bp=pledge_bp,
+                remaining=remaining,
+                reset=reset,
+                observed=observed,
+                blocked=bool(blocked),
+                quiet_until=quiet_until,
+                reserved_bp=reserved_bp,
+                active_leases=active_cnt,
+                now=now,
+            )
+            out.append(
+                {
+                    "user_id": uid,
+                    "login": member_map[uid],
+                    "provider": prov,
+                    "pledge_bp": pledge_bp,
+                    "remaining": remaining,
+                    "reset": reset,
+                    "observed": observed,
+                    "blocked": bool(blocked) if remaining is not None else False,
+                    "quiet_until": quiet_until,
+                    "last_served": last_served,
+                    "reserved_bp": reserved_bp,
+                    "active_leases": active_cnt,
+                    "available_bp": avail,
+                }
+            )
+        return out
+
+    def status(
+        self, user_id: int, with_devices: bool, with_jobs: bool = False
+    ) -> dict:
+        now = self.now()
+        member_map = self._active_member_map()
+        rows, worker_rows = self.s.tx(
+            lambda db: (
+                self._candidates(db, member_map, now),
+                db.execute(
+                    "SELECT user_id, providers FROM workers "
+                    "WHERE status != 'offline' AND last_seen > ?",
+                    (now - WORKER_TTL,),
+                ).fetchall(),
+            )
+        )
         pledged = dict.fromkeys(PROVIDERS, 0)
         headroom = dict.fromkeys(PROVIDERS, 0)
-        mine = {
-            p: {"pledge_bp": 0, "reading": None, "available_bp": 0} for p in PROVIDERS
-        }
-        rows = self.s.q(
-            "SELECT p.user_id, p.provider, p.pledge_bp, r.remaining, r.reset, r.observed, r.blocked "
-            "FROM pledges p LEFT JOIN readings r ON r.user_id = p.user_id AND r.provider = p.provider"
-        )
-        for uid, prov, pledge, remaining, reset, observed, blocked in rows:
-            if uid not in ids:
+        avail_sum = dict.fromkeys(PROVIDERS, 0)
+        res_sum = dict.fromkeys(PROVIDERS, 0)
+        worker_counts = dict.fromkeys(PROVIDERS, 0)
+        for w_uid, w_provs in worker_rows:
+            if w_uid not in member_map:
                 continue
+            for p in w_provs.split(","):
+                p = p.strip()
+                if p in worker_counts:
+                    worker_counts[p] += 1
+
+        mine = {
+            p: {
+                "pledge_bp": 0,
+                "reading": None,
+                "available_bp": 0,
+                "reserved_bp": 0,
+                "paused": False,
+            }
+            for p in PROVIDERS
+        }
+        for c in rows:
+            prov = c["provider"]
             pledged[prov] += 1
-            fresh = (
-                remaining is not None
-                and observed > now - FRESH
-                and reset > now
-                and not blocked
-            )
-            available = max(0, remaining - (FULL - pledge)) if fresh else 0
-            if available > 0:
+            avail_sum[prov] += c["available_bp"]
+            res_sum[prov] += c["reserved_bp"]
+            if c["available_bp"] > 0:
                 headroom[prov] += 1
-            if uid == user_id:
+            if c["user_id"] == user_id:
+                rem = c["remaining"]
+                fresh = (
+                    rem is not None
+                    and c["observed"] > now - FRESH
+                    and c["reset"] > now
+                    and not c["blocked"]
+                )
                 mine[prov] = {
-                    "pledge_bp": pledge,
-                    "available_bp": available,
+                    "pledge_bp": c["pledge_bp"],
+                    "available_bp": c["available_bp"],
+                    "reserved_bp": c["reserved_bp"],
+                    "paused": c["quiet_until"] > now,
                     "reading": None
-                    if remaining is None
+                    if rem is None
                     else {
-                        "remaining_bp": remaining,
-                        "reset": reset,
-                        "observed": observed,
-                        "blocked": bool(blocked),
+                        "remaining_bp": rem,
+                        "reset": c["reset"],
+                        "observed": c["observed"],
+                        "blocked": c["blocked"],
                         "fresh": fresh,
                     },
                 }
-        login = next((m[1] for m in members if m[0] == user_id), "")
+        login = member_map.get(user_id, "")
         out = {
             "me": login,
             "mine": mine,
             "team": {
-                "members": len(members),
+                "members": len(member_map),
                 "pledged": pledged,
                 "with_headroom": headroom,
+                "available_bp": avail_sum,
+                "reserved_bp": res_sum,
+                "workers": worker_counts,
             },
             "units": "bp is hundredths of a percent; 10000 = 100%",
         }
@@ -1080,6 +1232,27 @@ class App:
                     "SELECT id, name, created, last_used FROM devices WHERE user_id = ? ORDER BY created",
                     (user_id,),
                 )
+            ]
+        if with_jobs:
+            job_rows = self.s.q(
+                "SELECT j.id, j.provider, j.status, j.borrower_id, j.donor_id, "
+                "j.created, j.started, j.finished, j.exit_code "
+                "FROM jobs j ORDER BY j.seq DESC LIMIT 10"
+            )
+            out["recent_jobs"] = [
+                {
+                    "id": j[0],
+                    "provider": j[1],
+                    "status": j[2],
+                    "borrower": member_map.get(j[3], "member"),
+                    "donor": member_map.get(j[4], "") if j[4] else None,
+                    "created": j[5],
+                    "started": j[6],
+                    "finished": j[7],
+                    "exit_code": j[8],
+                }
+                for j in job_rows
+                if j[3] in member_map
             ]
         return out
 
@@ -1098,6 +1271,10 @@ class App:
                 "DELETE FROM readings WHERE user_id = ? AND provider = ?",
                 (user_id, doc["provider"]),
             )
+            self.s.q(
+                "DELETE FROM donor_state WHERE user_id = ? AND provider = ?",
+                (user_id, doc["provider"]),
+            )
         else:
             self.s.q(
                 "INSERT INTO pledges VALUES (?, ?, ?) ON CONFLICT(user_id, provider) "
@@ -1105,26 +1282,528 @@ class App:
                 (user_id, doc["provider"], pct * 100),
             )
 
-    def report(self, user_id: int, doc) -> None:
-        r = validate_report(doc, self.now())
-        self.s.q(
-            "INSERT INTO readings SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS "
-            "(SELECT 1 FROM pledges WHERE user_id=? AND provider=?) "
+    def _record_reading(
+        self, db, user_id: int, r: dict, now: int, *, attributed_lease: bool = False
+    ) -> None:
+        prov = r["provider"]
+        has_pledge = db.execute(
+            "SELECT 1 FROM pledges WHERE user_id = ? AND provider = ?",
+            (user_id, prov),
+        ).fetchone()
+        if not has_pledge:
+            return
+        prev = db.execute(
+            "SELECT remaining, reset FROM readings WHERE user_id = ? AND provider = ?",
+            (user_id, prov),
+        ).fetchone()
+        db.execute(
+            "INSERT INTO readings VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(user_id, provider) DO UPDATE SET "
             "remaining = excluded.remaining, reset = excluded.reset, observed = excluded.observed, "
             "blocked = excluded.blocked WHERE readings.reset <= excluded.observed OR "
             "(readings.reset = excluded.reset AND excluded.remaining <= readings.remaining)",
-            (
-                user_id,
-                r["provider"],
-                r["remaining"],
-                r["reset"],
-                self.now(),
-                int(r["blocked"]),
-                user_id,
-                r["provider"],
-            ),
+            (user_id, prov, r["remaining"], r["reset"], now, int(r["blocked"])),
         )
+        if not prev or prev[1] != r["reset"]:
+            db.execute(
+                "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                "VALUES (?, ?, 0, 0) ON CONFLICT(user_id, provider) DO UPDATE SET quiet_until = 0",
+                (user_id, prov),
+            )
+            return
+        if not attributed_lease and r["remaining"] < prev[0]:
+            pool_active = db.execute(
+                "SELECT 1 FROM leases WHERE donor_id = ? AND provider = ? "
+                "AND (status = 'active' OR (status = 'settled' AND settled_at >= ?)) LIMIT 1",
+                (user_id, prov, now - 30),
+            ).fetchone()
+            if not pool_active:
+                db.execute(
+                    "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                    "VALUES (?, ?, ?, 0) ON CONFLICT(user_id, provider) "
+                    "DO UPDATE SET quiet_until = excluded.quiet_until",
+                    (user_id, prov, now + QUIET_TTL),
+                )
+
+    def report(self, user_id: int, doc, *, attributed_lease: bool = False) -> None:
+        now = self.now()
+        r = validate_report(doc, now)
+        self.s.tx(
+            lambda db: self._record_reading(
+                db, user_id, r, now, attributed_lease=attributed_lease
+            )
+        )
+
+    # Leases & pooled execution
+
+    def acquire_lease(self, borrower_id: int, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        prov = doc.get("provider", "auto")
+        if prov != "auto" and prov not in PROVIDERS:
+            raise HTTPError(400, "provider must be claude, codex or auto")
+        reserve_bp = doc.get("reserve_bp", DEFAULT_RESERVE_BP)
+        if type(reserve_bp) is not int or not 1 <= reserve_bp <= FULL:
+            raise HTTPError(400, "reserve_bp must be 1-10000")
+        donor_login = doc.get("donor_login")
+        if donor_login is not None and not isinstance(donor_login, str):
+            raise HTTPError(400, "donor_login must be a string")
+        now = self.now()
+        member_map = self._active_member_map()
+
+        def take(db):
+            cands = self._candidates(
+                db, member_map, now, None if prov == "auto" else prov
+            )
+            if donor_login:
+                cands = [c for c in cands if c["login"] == donor_login]
+            chosen = pick_donor(cands, min_bp=1)
+            if not chosen:
+                return None
+            hold = min(reserve_bp, chosen["available_bp"])
+            lease_id = secrets.token_hex(12)
+            db.execute(
+                "INSERT INTO leases (id, donor_id, borrower_id, provider, reserve_bp, "
+                "status, job_id, created, expires) VALUES (?, ?, ?, ?, ?, 'active', NULL, ?, ?)",
+                (
+                    lease_id,
+                    chosen["user_id"],
+                    borrower_id,
+                    chosen["provider"],
+                    hold,
+                    now,
+                    now + LEASE_TTL,
+                ),
+            )
+            db.execute(
+                "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                "VALUES (?, ?, 0, ?) ON CONFLICT(user_id, provider) "
+                "DO UPDATE SET last_served = excluded.last_served",
+                (chosen["user_id"], chosen["provider"], now),
+            )
+            db.execute(
+                "INSERT INTO borrower_state (user_id, last_served) VALUES (?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET last_served = excluded.last_served",
+                (borrower_id, now),
+            )
+            return {
+                "lease_id": lease_id,
+                "donor": chosen["login"],
+                "provider": chosen["provider"],
+                "reserve_bp": hold,
+                "available_after_bp": chosen["available_bp"] - hold,
+                "expires": now + LEASE_TTL,
+            }
+
+        lease = self.s.tx(take)
+        if not lease:
+            raise HTTPError(
+                409, "no spare capacity available above protected baselines"
+            )
+        return lease
+
+    def release_lease(self, user_id: int, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        lease_id = doc.get("lease_id")
+        status = doc.get("status", "settled")
+        if not isinstance(lease_id, str) or status not in ("settled", "released"):
+            raise HTTPError(400, "invalid lease release request")
+        now = self.now()
+
+        def rel(db):
+            row = db.execute(
+                "SELECT borrower_id, donor_id FROM leases WHERE id = ? AND status = 'active'",
+                (lease_id,),
+            ).fetchone()
+            if not row:
+                return False
+            if user_id not in (row[0], row[1]):
+                raise HTTPError(403, "lease belongs to another member")
+            db.execute(
+                "UPDATE leases SET status = ?, settled_at = ? WHERE id = ?",
+                (status, now, lease_id),
+            )
+            return True
+
+        ok = self.s.tx(rel)
+        if not ok:
+            raise HTTPError(404, "active lease not found")
+        return {"ok": True, "lease_id": lease_id, "status": status}
+
+    @staticmethod
+    def _clean_providers(raw) -> list[str]:
+        if not isinstance(raw, list) or not raw:
+            raise HTTPError(400, "providers must be a non-empty list")
+        out = []
+        for p in raw:
+            if p not in PROVIDERS:
+                raise HTTPError(400, "provider must be claude or codex")
+            if p not in out:
+                out.append(p)
+        return out
+
+    def worker_heartbeat(self, dev: dict, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        provs = self._clean_providers(doc.get("providers"))
+        status = doc.get("status", "idle")
+        if status not in ("idle", "busy", "offline"):
+            raise HTTPError(400, "invalid worker status")
+        now = self.now()
+        self.s.q(
+            "INSERT INTO workers (device_id, user_id, providers, status, active_job_id, last_seen) "
+            "VALUES (?, ?, ?, ?, NULL, ?) "
+            "ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, "
+            "providers = excluded.providers, status = excluded.status, last_seen = excluded.last_seen",
+            (dev["device_id"], dev["user_id"], ",".join(provs), status, now),
+        )
+        return {"ok": True, "providers": provs, "last_seen": now}
+
+    def worker_claim(self, dev: dict, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        provs = self._clean_providers(doc.get("providers"))
+        wait_s = doc.get("wait_s", 0)
+        if type(wait_s) is not int or not 0 <= wait_s <= 5:
+            raise HTTPError(400, "wait_s must be 0-5")
+        member_map = self._active_member_map()
+        deadline = self.clock() + wait_s
+        while True:
+            job = self._try_claim_once(dev, provs, member_map)
+            if job is not None:
+                return {"job": job}
+            if self.clock() >= deadline:
+                return {"job": None}
+            time.sleep(0.25)
+
+    def _try_claim_once(
+        self, dev: dict, provs: list[str], member_map: dict[int, str]
+    ) -> dict | None:
+        now = self.now()
+
+        def claim(db):
+            self._sweep_expired(db, now)
+            db.execute(
+                "INSERT INTO workers (device_id, user_id, providers, status, active_job_id, last_seen) "
+                "VALUES (?, ?, ?, 'idle', NULL, ?) "
+                "ON CONFLICT(device_id) DO UPDATE SET user_id = excluded.user_id, "
+                "providers = excluded.providers, status = 'idle', active_job_id = NULL, "
+                "last_seen = excluded.last_seen",
+                (dev["device_id"], dev["user_id"], ",".join(provs), now),
+            )
+            cands = self._candidates(db, member_map, now)
+            my_eligible = {
+                c["provider"]: c
+                for c in cands
+                if c["user_id"] == dev["user_id"]
+                and c["provider"] in provs
+                and c["available_bp"] > 0
+            }
+            if not my_eligible:
+                return None
+
+            idle_workers = db.execute(
+                "SELECT device_id, user_id, providers FROM workers "
+                "WHERE status = 'idle' AND last_seen > ?",
+                (now - WORKER_TTL,),
+            ).fetchall()
+            idle_by_prov: dict[str, set[int]] = {p: set() for p in PROVIDERS}
+            for _did, w_uid, w_provs in idle_workers:
+                if w_uid not in member_map:
+                    continue
+                for wp in w_provs.split(","):
+                    wp = wp.strip()
+                    if wp in idle_by_prov:
+                        idle_by_prov[wp].add(w_uid)
+
+            q_rows = db.execute(
+                "SELECT id, seq, borrower_id, provider, model, prompt, bundle_b64, created "
+                "FROM jobs WHERE status = 'queued' ORDER BY seq ASC"
+            ).fetchall()
+            if not q_rows:
+                return None
+            b_last = dict(
+                db.execute("SELECT user_id, last_served FROM borrower_state").fetchall()
+            )
+            matching = []
+            for r in q_rows:
+                j_prov = r[3]
+                if j_prov == "auto":
+                    ok_provs = list(my_eligible.keys())
+                elif j_prov in my_eligible:
+                    ok_provs = [j_prov]
+                else:
+                    continue
+                # Pick the provider where this worker's donor has the lowest exhaustion.
+                best_p = min(
+                    ok_provs,
+                    key=lambda p: exhaustion_fraction(
+                        my_eligible[p]["pledge_bp"], my_eligible[p]["available_bp"]
+                    ),
+                )
+                # Yield briefly if a strictly fairer idle online worker can take this job.
+                my_c = my_eligible[best_p]
+                my_key = (
+                    exhaustion_fraction(my_c["pledge_bp"], my_c["available_bp"]),
+                    my_c["last_served"],
+                    my_c["user_id"],
+                )
+                fairer_online = False
+                if now - r[7] < CLAIM_GRACE:
+                    for other in cands:
+                        if (
+                            other["user_id"] != dev["user_id"]
+                            and other["available_bp"] > 0
+                            and (j_prov == "auto" or other["provider"] == j_prov)
+                            and other["user_id"] in idle_by_prov.get(other["provider"], set())
+                        ):
+                            o_key = (
+                                exhaustion_fraction(
+                                    other["pledge_bp"], other["available_bp"]
+                                ),
+                                other["last_served"],
+                                other["user_id"],
+                            )
+                            if o_key < my_key:
+                                fairer_online = True
+                                break
+                if fairer_online:
+                    continue
+                matching.append(
+                    {
+                        "id": r[0],
+                        "seq": r[1],
+                        "borrower_id": r[2],
+                        "chosen_provider": best_p,
+                        "model": r[4],
+                        "prompt": r[5],
+                        "bundle_b64": r[6],
+                        "created": r[7],
+                    }
+                )
+            job = pick_queued_job(matching, b_last)
+            if not job:
+                return None
+            prov = job["chosen_provider"]
+            chosen = my_eligible[prov]
+            hold = min(DEFAULT_RESERVE_BP, chosen["available_bp"])
+            lease_id = secrets.token_hex(12)
+            db.execute(
+                "INSERT INTO leases (id, donor_id, borrower_id, provider, reserve_bp, "
+                "status, job_id, created, expires) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                (
+                    lease_id,
+                    dev["user_id"],
+                    job["borrower_id"],
+                    prov,
+                    hold,
+                    job["id"],
+                    now,
+                    now + LEASE_TTL,
+                ),
+            )
+            db.execute(
+                "UPDATE jobs SET status = 'running', donor_id = ?, worker_device_id = ?, "
+                "lease_id = ?, provider = ?, started = ? WHERE id = ?",
+                (dev["user_id"], dev["device_id"], lease_id, prov, now, job["id"]),
+            )
+            db.execute(
+                "UPDATE workers SET status = 'busy', active_job_id = ?, last_seen = ? "
+                "WHERE device_id = ?",
+                (job["id"], now, dev["device_id"]),
+            )
+            db.execute(
+                "INSERT INTO donor_state (user_id, provider, quiet_until, last_served) "
+                "VALUES (?, ?, 0, ?) ON CONFLICT(user_id, provider) "
+                "DO UPDATE SET last_served = excluded.last_served",
+                (dev["user_id"], prov, now),
+            )
+            db.execute(
+                "INSERT INTO borrower_state (user_id, last_served) VALUES (?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET last_served = excluded.last_served",
+                (job["borrower_id"], now),
+            )
+            return {
+                "id": job["id"],
+                "provider": prov,
+                "model": job["model"],
+                "prompt": job["prompt"],
+                "bundle_b64": job["bundle_b64"],
+                "lease_id": lease_id,
+                "reserve_bp": hold,
+            }
+
+        return self.s.tx(claim)
+
+    def worker_complete(self, dev: dict, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        job_id = doc.get("job_id")
+        if not isinstance(job_id, str) or not job_id:
+            raise HTTPError(400, "job_id required")
+        exit_code = doc.get("exit_code", 1)
+        if type(exit_code) is not int:
+            raise HTTPError(400, "exit_code must be an integer")
+        stdout = str(doc.get("stdout") or "")[:MAX_OUTPUT]
+        stderr = str(doc.get("stderr") or "")[:MAX_OUTPUT]
+        patch = str(doc.get("patch") or "")[:MAX_OUTPUT]
+        error = str(doc.get("error") or "")[:4096]
+        reading = doc.get("reading")
+        now = self.now()
+        parsed_reading = (
+            validate_report(reading, now) if reading is not None else None
+        )
+
+        def finish(db):
+            row = db.execute(
+                "SELECT worker_device_id, lease_id, status FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPError(404, "job not found")
+            if row[0] != dev["device_id"]:
+                raise HTTPError(403, "job is assigned to another worker")
+            if row[2] != "running":
+                raise HTTPError(409, f"job is {row[2]}")
+            final_status = "completed" if exit_code == 0 and not error else "failed"
+            db.execute(
+                "UPDATE jobs SET status = ?, stdout = ?, stderr = ?, patch = ?, "
+                "exit_code = ?, error = ?, finished = ?, bundle_b64 = NULL WHERE id = ?",
+                (final_status, stdout, stderr, patch, exit_code, error, now, job_id),
+            )
+            if row[1]:
+                db.execute(
+                    "UPDATE leases SET status = 'settled', settled_at = ? "
+                    "WHERE id = ? AND status = 'active'",
+                    (now, row[1]),
+                )
+            db.execute(
+                "UPDATE workers SET status = 'idle', active_job_id = NULL, last_seen = ? "
+                "WHERE device_id = ?",
+                (now, dev["device_id"]),
+            )
+            if parsed_reading is not None:
+                self._record_reading(
+                    db, dev["user_id"], parsed_reading, now, attributed_lease=True
+                )
+            return {"ok": True, "job_id": job_id, "status": final_status}
+
+        return self.s.tx(finish)
+
+    def submit_job(self, borrower_id: int, doc) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        prov = doc.get("provider", "auto")
+        if prov != "auto" and prov not in PROVIDERS:
+            raise HTTPError(400, "provider must be claude, codex or auto")
+        prompt = doc.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT:
+            raise HTTPError(400, "prompt must be a non-empty string")
+        model = doc.get("model")
+        if model is not None and (not isinstance(model, str) or len(model) > 128):
+            raise HTTPError(400, "invalid model")
+        bundle_b64 = doc.get("bundle_b64")
+        if bundle_b64 is not None and (
+            not isinstance(bundle_b64, str) or len(bundle_b64) > 6 * 1024 * 1024
+        ):
+            raise HTTPError(400, "workspace bundle too large")
+        now = self.now()
+        member_map = self._active_member_map()
+
+        def enqueue(db):
+            cands = self._candidates(
+                db, member_map, now, None if prov == "auto" else prov
+            )
+            w_rows = db.execute(
+                "SELECT user_id, providers, status FROM workers "
+                "WHERE status != 'offline' AND last_seen > ?",
+                (now - WORKER_TTL,),
+            ).fetchall()
+            online_uids: dict[str, set[int]] = {p: set() for p in PROVIDERS}
+            for w_uid, w_provs, _st in w_rows:
+                if w_uid not in member_map:
+                    continue
+                for wp in w_provs.split(","):
+                    wp = wp.strip()
+                    if wp in online_uids:
+                        online_uids[wp].add(w_uid)
+            want = PROVIDERS if prov == "auto" else (prov,)
+            if not any(online_uids[p] for p in want):
+                raise HTTPError(
+                    503,
+                    f"no online worker for {prov}. Run `coffer worker` on a contributor machine.",
+                )
+            has_room = any(
+                c["user_id"] in online_uids.get(c["provider"], set())
+                and (c["available_bp"] > 0 or c["active_leases"] > 0)
+                for c in cands
+            )
+            if not has_room:
+                raise HTTPError(
+                    409,
+                    f"no spare {prov} capacity above protected baselines right now",
+                )
+            seq = db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM jobs").fetchone()[0]
+            job_id = secrets.token_hex(12)
+            db.execute(
+                "INSERT INTO jobs (id, seq, borrower_id, provider, model, prompt, mode, "
+                "status, bundle_b64, created) VALUES (?, ?, ?, ?, ?, ?, 'remote', 'queued', ?, ?)",
+                (job_id, seq, borrower_id, prov, model, prompt, bundle_b64, now),
+            )
+            return {"job_id": job_id, "status": "queued", "provider": prov}
+
+        return self.s.tx(enqueue)
+
+    def get_job(self, user_id: int, job_id: str) -> dict:
+        row = self.s.q(
+            "SELECT id, borrower_id, donor_id, provider, model, status, stdout, stderr, "
+            "patch, exit_code, error, created, started, finished FROM jobs WHERE id = ?",
+            (job_id,),
+        )
+        if not row:
+            raise HTTPError(404, "job not found")
+        r = row[0]
+        if user_id not in (r[1], r[2]):
+            raise HTTPError(403, "job belongs to another member")
+        member_map = self._active_member_map()
+        return {
+            "id": r[0],
+            "borrower": member_map.get(r[1], ""),
+            "donor": member_map.get(r[2], "") if r[2] else None,
+            "provider": r[3],
+            "model": r[4],
+            "status": r[5],
+            "stdout": r[6],
+            "stderr": r[7],
+            "patch": r[8],
+            "exit_code": r[9],
+            "error": r[10],
+            "created": r[11],
+            "started": r[12],
+            "finished": r[13],
+        }
+
+    def cancel_job(self, user_id: int, job_id: str) -> dict:
+        now = self.now()
+
+        def cancel(db):
+            row = db.execute(
+                "SELECT borrower_id, status, lease_id FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPError(404, "job not found")
+            if row[0] != user_id:
+                raise HTTPError(403, "job belongs to another member")
+            if row[1] != "queued":
+                raise HTTPError(409, f"cannot cancel job in state {row[1]}")
+            db.execute(
+                "UPDATE jobs SET status = 'cancelled', finished = ? WHERE id = ?",
+                (now, job_id),
+            )
+            if row[2]:
+                db.execute(
+                    "UPDATE leases SET status = 'released', settled_at = ? WHERE id = ?",
+                    (now, row[2]),
+                )
+            return {"ok": True, "id": job_id, "status": "cancelled"}
+
+        return self.s.tx(cancel)
 
     def pair_start(self, doc) -> dict:
         token = doc.get("token") if isinstance(doc, dict) else None
@@ -1171,7 +1850,7 @@ class App:
                 return None
             db.execute("DELETE FROM pairings WHERE token_hash = ?", (row[0],))
             db.execute(
-                "INSERT INTO devices VALUES (?, ?, ?, ?, 'report status', ?, NULL)",
+                "INSERT INTO devices VALUES (?, ?, ?, ?, 'report status execute worker', ?, NULL)",
                 (row[0], secrets.token_hex(6), sess["user_id"], row[1], self.now()),
             )
             return row[1]
@@ -1282,12 +1961,12 @@ class Handler(BaseHTTPRequestHandler):
             raise HTTPError(415, "send a form")
         return urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"))
 
-    def body(self):
+    def body(self, max_bytes: int = MAX_BODY):
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             n = -1
-        if not 0 <= n <= MAX_BODY:
+        if not 0 <= n <= max_bytes:
             raise HTTPError(413, "body too large")
         if "application/json" not in self.headers.get("Content-Type", ""):
             raise HTTPError(415, "send application/json")
@@ -1384,7 +2063,7 @@ class Handler(BaseHTTPRequestHandler):
             if not sess:
                 self.json(200, {"signed_in": False, **auth})
                 return
-            doc = app.status(sess["user_id"], with_devices=True)
+            doc = app.status(sess["user_id"], with_devices=True, with_jobs=True)
             doc.update(signed_in=True, csrf=sess["csrf"], **auth)
             if sess["admin"]:
                 doc["admin"] = app.admin_view()
@@ -1392,6 +2071,12 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/status":
             dev = app.device(self.headers.get("Authorization"), "status")
             self.json(200, app.status(dev["user_id"], with_devices=False))
+        elif url.path.startswith("/api/jobs/") and len(url.path) > len("/api/jobs/"):
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            job_id = url.path[len("/api/jobs/") :]
+            if "/" in job_id:
+                raise HTTPError(404, "not found")
+            self.json(200, app.get_job(dev["user_id"], job_id))
         else:
             raise HTTPError(404, "not found")
 
@@ -1518,6 +2203,10 @@ class Handler(BaseHTTPRequestHandler):
                 "DELETE FROM devices WHERE id = ? AND user_id = ?",
                 (str(dev_id), sess["user_id"]),
             )
+            app.s.q(
+                "DELETE FROM workers WHERE device_id = ? AND user_id = ?",
+                (str(dev_id), sess["user_id"]),
+            )
             self.json(200, {"revoked": dev_id})
         elif path == "/logout":
             sess = self.browser_post()
@@ -1534,7 +2223,32 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/device/revoke":
             dev = app.device(self.headers.get("Authorization"), "status")
             app.s.q("DELETE FROM devices WHERE token_hash = ?", (dev["token_hash"],))
+            app.s.q("DELETE FROM workers WHERE device_id = ?", (dev["device_id"],))
             self.json(200, {"revoked": True})
+        elif path == "/api/leases/acquire":
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            self.json(200, app.acquire_lease(dev["user_id"], self.body()))
+        elif path == "/api/leases/release":
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            self.json(200, app.release_lease(dev["user_id"], self.body()))
+        elif path == "/api/worker/heartbeat":
+            dev = app.device(self.headers.get("Authorization"), "worker")
+            self.json(200, app.worker_heartbeat(dev, self.body()))
+        elif path == "/api/worker/claim":
+            dev = app.device(self.headers.get("Authorization"), "worker")
+            self.json(200, app.worker_claim(dev, self.body()))
+        elif path == "/api/worker/complete":
+            dev = app.device(self.headers.get("Authorization"), "worker")
+            self.json(200, app.worker_complete(dev, self.body(MAX_JOB_BODY)))
+        elif path == "/api/jobs":
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            self.json(200, app.submit_job(dev["user_id"], self.body(MAX_JOB_BODY)))
+        elif path.startswith("/api/jobs/") and path.endswith("/cancel"):
+            dev = app.device(self.headers.get("Authorization"), "execute")
+            job_id = path[len("/api/jobs/") : -len("/cancel")]
+            if not job_id or "/" in job_id:
+                raise HTTPError(404, "not found")
+            self.json(200, app.cancel_job(dev["user_id"], job_id))
         else:
             raise HTTPError(404, "not found")
 

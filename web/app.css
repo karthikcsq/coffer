@@ -35,3 +35,4 @@ button:disabled{opacity:.55;cursor:default}
 .stack input,#link{display:block;padding:14px;width:100%;min-width:0;border-radius:10px;border:1px solid #d4dce9;font:16px monospace}
 .stack button{margin-top:20px}.stack small{display:block;margin-top:14px}
 #admin{font:14px Arial,sans-serif}#admin .line{padding:4px 0}#newlink{margin:10px 0}
+#activity{font:14px Arial,sans-serif}#activity .line{padding:4px 0}

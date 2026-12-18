@@ -1,25 +1,51 @@
 # Coffer
 
-**The goal of Coffer is to let you keep working when you hit your limit by drawing on spare Claude Code or Codex usage your teammates have offered.**
+**Coffer lets your team pool spare Claude Code and Codex capacity—or switch automatically across multiple accounts on one machine.**
 
-Each teammate sets a weekly percentage once. Coffer tracks how much of that offer remains as they use their own plan. The dashboard and CLI show how many teammates have capacity available for each provider.
-
-The current release tracks offers and usage. Automatic routing through a teammate’s plan is still unimplemented.
+Each teammate sets a weekly percentage once (for example, 20% leaves an 80% protected floor for their own work). Coffer monitors remaining allowance, reserves capacity atomically, pauses lending if personal activity is detected, and dispatches `coffer run` tasks across contributors with room to spare.
 
 ## Join your team
 
 Open the invite your admin sent. Choose a username and password, pick Claude Code or Codex, then set your percentage and click **Save**.
 
-To keep your balance current, run this once on your Mac or Linux laptop with Python 3.10 or newer. Use your team’s URL.
+On your Mac or Linux laptop (Python 3.10+), install `coffer` with your team’s URL:
 
 ```sh
 curl -fsSLo setup.sh https://raw.githubusercontent.com/karthikcsq/coffer/main/setup.sh
-bash setup.sh client https://coffer.example.com --codex --statusline
+bash setup.sh client https://coffer.example.com --codex --statusline --worker
 ```
 
-Keep `--codex` for Codex and `--statusline` for Claude Code. Enter the terminal code under **Devices**. Codex updates every two minutes while you have an offer. For Claude Code, start a new session and send a prompt.
+Enter the terminal code under **Devices**.
 
-Check your balance with `coffer status`. Agents can use `coffer status --json`.
+- `--codex` polls Codex limits every 2 minutes while your offer is above 0%.
+- `--statusline` reports Claude Code limits on session updates.
+- `--worker` runs a background pool worker so teammates can use your spare capacity above your protected floor.
+
+## Run tasks from the pool
+
+```sh
+coffer run "Fix the failing unit test in auth.py"
+coffer run --provider claude --apply "Refactor parser.py"
+coffer run --continue "Now add regression tests"
+coffer status
+```
+
+Coffer packages tracked/unignored files, routes the job to the contributor with the lowest consumed share of their pledge, runs it in an isolated temporary directory, prints the output, and saves any diff to `.coffer/last.patch` (or applies it directly with `--apply`).
+
+## Multiple local accounts (one machine or shared VM)
+
+Manage multiple signed-in Claude Code or Codex profiles with automatic failover and baseline protection:
+
+```sh
+coffer profile add acct1 --provider claude --pledge 100
+coffer profile login acct1
+coffer profile add acct2 --provider codex --pledge 50
+coffer profile login acct2
+coffer profiles
+coffer run "Finish implementing the dashboard"
+```
+
+Coffer isolates each profile under `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, locks the active profile during a run, and automatically switches to the next available profile when one hits its floor or rate limit.
 
 ## Start a team
 

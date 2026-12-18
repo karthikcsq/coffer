@@ -26,9 +26,12 @@
 <div class="amount"><output for="percent" id="value">0</output> for the team</div>
 <div class="track"><div id="bars"></div><input type="range" id="percent" value="0" min="0" max="100"></div>
 <div class="scale"><span>0%</span><span>100%</span></div>
-<footer><div><div id="reading"></div><small id="note" role="status">Monitoring only</small></div><button id="save">Save</button></footer>
+<footer><div><div id="reading"></div><small id="note" role="status">Pool ready</small></div><button id="save">Save</button></footer>
 </form>
-<div class="line bottom"><span id="team"></span><span><button class="link" id="admin-toggle" aria-expanded="false" aria-controls="admin" hidden>Admin</button><button class="link" id="toggle" aria-expanded="false" aria-controls="reporters">Devices</button></span></div>
+<div class="line bottom"><span id="team"></span><span><button class="link" id="activity-toggle" aria-expanded="false" aria-controls="activity" hidden>Activity</button><button class="link" id="admin-toggle" aria-expanded="false" aria-controls="admin" hidden>Admin</button><button class="link" id="toggle" aria-expanded="false" aria-controls="reporters">Devices</button></span></div>
+<section id="activity" hidden>
+<div id="jobs"></div>
+</section>
 <section id="reporters" hidden>
 <form id="pair"><label for="code">Code from your terminal</label>
 <div class="line"><input id="code" autocomplete="off" maxlength="9" placeholder="ABCD-EFGH" required><button>Approve</button></div></form>

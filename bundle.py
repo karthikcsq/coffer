@@ -5,8 +5,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 FILES = [
     "server.py",
+    "allocator.py",
     "usage.py",
     "reporter.py",
+    "runner.py",
     "codex_probe.py",
     "scheduler.py",
     "web/index.html",
