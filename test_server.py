@@ -127,16 +127,16 @@ class Pool:
             pass
         else:
             env.update(
-                AI_POOL_GITHUB_CLIENT_ID="cid",
-                AI_POOL_GITHUB_CLIENT_SECRET=SECRET,
-                AI_POOL_ALLOWED_GITHUB_IDS=f"{ALICE},{BOB}",
+                COFFER_GITHUB_CLIENT_ID="cid",
+                COFFER_GITHUB_CLIENT_SECRET=SECRET,
+                COFFER_ALLOWED_GITHUB_IDS=f"{ALICE},{BOB}",
             )
         env.update(
-            AI_POOL_PUBLIC_URL=self.url,
-            AI_POOL_LISTEN=f"127.0.0.1:{self.port}",
-            AI_POOL_DB=str(db or tmp / "pool.db"),
-            AI_POOL_GITHUB_OAUTH_BASE=gh,
-            AI_POOL_GITHUB_API_BASE=gh,
+            COFFER_PUBLIC_URL=self.url,
+            COFFER_LISTEN=f"127.0.0.1:{self.port}",
+            COFFER_DB=str(db or tmp / "pool.db"),
+            COFFER_GITHUB_OAUTH_BASE=gh,
+            COFFER_GITHUB_API_BASE=gh,
         )
         env.update(env_extra or {})
         self.gh_url = gh
@@ -184,19 +184,19 @@ class Pool:
         location = headers["Location"]
         q = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
         state_cookie = re.search(
-            r"__Host-aipool_state=([^;]+)", headers["Set-Cookie"]
+            r"__Host-coffer_state=([^;]+)", headers["Set-Cookie"]
         ).group(1)
         code = f"code-{login}-{time.monotonic_ns()}"
         FakeGitHub.codes[code] = (gid, login, q["code_challenge"][0])
         path = f"/oauth/callback?code={code}&state={q['state'][0]}"
         status, headers, doc = self.request(
-            "GET", path, headers={"Cookie": f"__Host-aipool_state={state_cookie}"}
+            "GET", path, headers={"Cookie": f"__Host-coffer_state={state_cookie}"}
         )
         if status != 303:
             return status, doc, None
         cookies = headers.get_all("Set-Cookie")
         session = next(
-            c for c in cookies if c.startswith("__Host-aipool_session=")
+            c for c in cookies if c.startswith("__Host-coffer_session=")
         ).split(";")[0]
         return status, doc, Browser(self, session)
 
@@ -224,7 +224,7 @@ def cli_env(home: Path):
         "PATH": os.environ["PATH"],
         "TMPDIR": tempfile.gettempdir(),
         "HOME": str(home),
-        "AI_POOL_NO_BROWSER": "1",
+        "COFFER_NO_BROWSER": "1",
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_DATA_HOME": str(home / ".local/share"),
     }
@@ -305,7 +305,7 @@ class ServerTest(unittest.TestCase):
             ],
         )
         self.assertEqual(code, 0, err)
-        cfg = home / ".config/ai-pool/config.json"
+        cfg = home / ".config/coffer/config.json"
         self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
         self.assertEqual(alice.me()["devices"][0]["name"], "alice-mac")
         self.assertEqual(bob.me()["devices"], [])
@@ -378,10 +378,10 @@ class ServerTest(unittest.TestCase):
         bad = pool.request(
             "GET",
             f"/oauth/callback?code=c1&state={q['state'][0]}",
-            headers={"Cookie": "__Host-aipool_state=other"},
+            headers={"Cookie": "__Host-coffer_state=other"},
         )
         self.assertEqual(bad[0], 400)
-        good_cookie = {"Cookie": f"__Host-aipool_state={q['state'][0]}"}
+        good_cookie = {"Cookie": f"__Host-coffer_state={q['state'][0]}"}
         self.assertEqual(
             pool.request(
                 "GET",
@@ -459,7 +459,7 @@ class ServerTest(unittest.TestCase):
             ],
         )
         self.assertEqual(code, 0, err)
-        token = json.loads((home / ".config/ai-pool/config.json").read_text())["token"]
+        token = json.loads((home / ".config/coffer/config.json").read_text())["token"]
         auth = {"Authorization": "Bearer " + token}
         reading = {
             "provider": "claude",
@@ -538,9 +538,9 @@ class SetupFlowTest(unittest.TestCase):
             "PATH": os.environ["PATH"],
             "TMPDIR": tempfile.gettempdir(),
             "HOME": str(tmp / "admin"),
-            "AI_POOL_ROOT": str(root),
-            "AI_POOL_NO_SYSTEMD": "1",
-            "AI_POOL_GITHUB_CLIENT_SECRET": SECRET,
+            "COFFER_ROOT": str(root),
+            "COFFER_NO_SYSTEMD": "1",
+            "COFFER_GITHUB_CLIENT_SECRET": SECRET,
         }
         args = [
             "bash",
@@ -557,17 +557,17 @@ class SetupFlowTest(unittest.TestCase):
             args, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        env_file = root / "etc/ai-pool-server/server.env"
+        env_file = root / "etc/coffer/server.env"
         self.assertEqual(env_file.stat().st_mode & 0o777, 0o640)
         self.assertNotIn(SECRET, r.stdout + r.stderr)
         # Rerun without the secret keeps it and updates the allowlist.
-        env.pop("AI_POOL_GITHUB_CLIENT_SECRET")
+        env.pop("COFFER_GITHUB_CLIENT_SECRET")
         args[-1] = f"{ALICE},{BOB},404"
         r = subprocess.run(
             args, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"AI_POOL_GITHUB_CLIENT_SECRET={SECRET}\n", env_file.read_text())
+        self.assertIn(f"COFFER_GITHUB_CLIENT_SECRET={SECRET}\n", env_file.read_text())
         self.assertIn("ALLOWED_GITHUB_IDS=101,202,404", env_file.read_text())
         bad = subprocess.run(
             [
@@ -587,7 +587,7 @@ class SetupFlowTest(unittest.TestCase):
         )
         self.assertNotEqual(bad.returncode, 0)
 
-        pool = Pool(tmp, env_file, root / "opt/ai-pool-server/server.py")
+        pool = Pool(tmp, env_file, root / "opt/coffer/server.py")
         self.addCleanup(pool.close)
         _, _, alice = pool.sign_in(ALICE, "alice")
         alice.post("/api/pledge", {"provider": "claude", "percent": 25})
@@ -610,12 +610,13 @@ class SetupFlowTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("Installed", out)
         scheduled = (
-            "Library/LaunchAgents/com.ai-pool.codex.plist"
+            "Library/LaunchAgents/com.coffer.codex.plist"
             if sys.platform == "darwin"
-            else ".config/systemd/user/ai-pool-codex.timer"
+            else ".config/systemd/user/coffer-codex.timer"
         )
         self.assertTrue((home / scheduled).is_file())
-        launcher = home / ".local/bin/ai-pool"
+        launcher = home / ".local/bin/coffer"
+        self.assertTrue(launcher.is_file())
         settings = json.loads((home / ".claude/settings.json").read_text())
         self.assertEqual(settings["statusLine"]["command"], f"{launcher} statusline")
         r = subprocess.run(
@@ -626,7 +627,7 @@ class SetupFlowTest(unittest.TestCase):
             text=True,
             timeout=10,
         )
-        self.assertEqual(r.stdout, "pool: 1/1 ready\n", r.stderr)
+        self.assertEqual(r.stdout, "coffer: 1/1 ready\n", r.stderr)
         self.assertEqual(alice.me()["mine"]["claude"]["reading"]["remaining_bp"], 9000)
 
 

@@ -32,12 +32,12 @@ class CodexError(Exception):
 
 
 def find_codex() -> str:
-    """Absolute path of the codex executable from AI_POOL_CODEX or PATH."""
-    explicit = os.environ.get("AI_POOL_CODEX")
+    """Absolute path of the codex executable from COFFER_CODEX or PATH."""
+    explicit = os.environ.get("COFFER_CODEX")
     if explicit:
         if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
             return os.path.abspath(explicit)
-        raise CodexError(f"AI_POOL_CODEX is not an executable file: {explicit}")
+        raise CodexError(f"COFFER_CODEX is not an executable file: {explicit}")
     found = shutil.which("codex")
     if not found:
         raise CodexError(
@@ -126,8 +126,8 @@ def read_rate_limits(codex: str | None = None, timeout: float = TIMEOUT) -> str:
                 "id": 1,
                 "params": {
                     "clientInfo": {
-                        "name": "ai_pool",
-                        "title": "AI Pool",
+                        "name": "coffer",
+                        "title": "Coffer",
                         "version": "1",
                     }
                 },

@@ -1,14 +1,14 @@
 [Unit]
-Description=AI plan pool web server
+Description=Coffer web server
 After=network.target
 
 [Service]
-User=ai-pool-server
-Group=ai-pool-server
-EnvironmentFile=/etc/ai-pool-server/server.env
-Environment=AI_POOL_DB=/var/lib/ai-pool-server/pool.db
-ExecStart=/usr/bin/python3 -I -B /opt/ai-pool-server/server.py
-StateDirectory=ai-pool-server
+User=coffer
+Group=coffer
+EnvironmentFile=/etc/coffer/server.env
+Environment=COFFER_DB=/var/lib/coffer/pool.db
+ExecStart=/usr/bin/python3 -I -B /opt/coffer/server.py
+StateDirectory=coffer
 StateDirectoryMode=0700
 Restart=on-failure
 NoNewPrivileges=true

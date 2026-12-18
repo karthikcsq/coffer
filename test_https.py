@@ -1,6 +1,6 @@
 """Automatic HTTPS in the admin installer, run against mocked apt-get, caddy, systemctl, ss and DNS.
 
-Runs installer.sh into a scratch root with AI_POOL_NO_SYSTEMD=1. Nothing privileged runs:
+Runs installer.sh into a scratch root with COFFER_NO_SYSTEMD=1. Nothing privileged runs:
 every system command the HTTPS path calls is a stub on PATH that records its arguments.
 """
 
@@ -22,7 +22,7 @@ STOCK = """# The Caddyfile is an easy way to configure your Caddy web server.
 }
 """
 MARK = (
-    "# Managed by ai-pool setup.sh; rerun setup.sh to change, edits here are replaced."
+    "# Managed by coffer setup.sh; rerun setup.sh to change, edits here are replaced."
 )
 
 STUBS = {
@@ -35,8 +35,8 @@ STUBS = {
     'printf "%s STREAM %s\\n" "$MOCK_DNS" "$2"',
     "apt-get": 'echo "apt-get $*" >>"$MOCK_LOG"\n'
     'case $* in *install*) cp "$MOCK_BIN/caddy.pkg" "$MOCK_BIN/caddy"\n'
-    '  mkdir -p "$AI_POOL_ROOT/etc/caddy"\n'
-    '  [ -f "$AI_POOL_ROOT/etc/caddy/Caddyfile" ] || cp "$MOCK_STOCK" "$AI_POOL_ROOT/etc/caddy/Caddyfile";;\n'
+    '  mkdir -p "$COFFER_ROOT/etc/caddy"\n'
+    '  [ -f "$COFFER_ROOT/etc/caddy/Caddyfile" ] || cp "$MOCK_STOCK" "$COFFER_ROOT/etc/caddy/Caddyfile";;\n'
     "esac",
     "caddy.pkg": 'echo "caddy $*" >>"$MOCK_LOG"; [ -z "${MOCK_CADDY_INVALID-}" ]',
 }
@@ -61,8 +61,8 @@ class HttpsInstallerTest(unittest.TestCase):
         self.env = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
-            "AI_POOL_ROOT": str(self.root),
-            "AI_POOL_NO_SYSTEMD": "1",
+            "COFFER_ROOT": str(self.root),
+            "COFFER_NO_SYSTEMD": "1",
             "TMPDIR": str(self.tmp),
             "MOCK_LOG": str(self.log),
             "MOCK_BIN": str(self.bin),
@@ -109,8 +109,8 @@ class HttpsInstallerTest(unittest.TestCase):
         self.assertTrue(text.startswith(MARK))
         self.assertIn("exclude http.log.error", text)
         self.assertIn("pool.example.com {\n\treverse_proxy 127.0.0.1:8795", text)
-        config = (self.root / "etc/ai-pool-server/server.env").read_text()
-        self.assertIn("AI_POOL_PUBLIC_URL=https://pool.example.com\n", config)
+        config = (self.root / "etc/coffer/server.env").read_text()
+        self.assertIn("COFFER_PUBLIC_URL=https://pool.example.com\n", config)
         self.assertTrue(
             any(c.startswith("caddy validate --adapter caddyfile") for c in calls)
         )

@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# AI plan pool setup. Generated setup.sh embeds the files below; edit installer.sh.
+# Coffer setup. Generated setup.sh embeds the files below; edit installer.sh.
 #   Admin, once:  sudo bash setup.sh server [--url https://pool.example.com --org ORG --team TEAM]
 #   No GitHub:    sudo bash setup.sh server --local --url https://pool.example.com
 #   With HTTPS:   sudo bash setup.sh server --local --url https://pool.example.com --https
-#   Legacy OAuth: sudo bash setup.sh server --url URL --github-client-id ID --allow 1234,5678
+#   OAuth: sudo bash setup.sh server --url URL --github-client-id ID --allow 1234,5678
 #   Engineer:     bash setup.sh client https://pool.example.com [--codex] [--statusline]
 set -eu
 
-ROOT=${AI_POOL_ROOT:-}          # tests install under a scratch root
-PREFIX=$ROOT/opt/ai-pool-server
-ETC=$ROOT/etc/ai-pool-server
+ROOT=${COFFER_ROOT:-}          # tests install under a scratch root
+PREFIX=$ROOT/opt/coffer
+ETC=$ROOT/etc/coffer
 UNIT_DIR=$ROOT/etc/systemd/system
-STATE=$ROOT/var/lib/ai-pool-server
-SVC=ai-pool-server
+STATE=$ROOT/var/lib/coffer
+SVC=coffer
 CADDY_DIR=$ROOT/etc/caddy
-CADDY_MARK='# Managed by ai-pool setup.sh; rerun setup.sh to change, edits here are replaced.'
+CADDY_MARK='# Managed by coffer setup.sh; rerun setup.sh to change, edits here are replaced.'
 
 die() { printf 'setup.sh: %s\n' "$*" >&2; exit 1; }
 
@@ -26,8 +26,8 @@ Local:     sudo bash setup.sh server --local --url https://POOL
            (usernames and passwords, invite links from the admin; no GitHub or email)
 HTTPS:     add --https to any server command to install Caddy for automatic certificates
            (needs DNS for POOL pointing here and ports 80 and 443 free); --no-https skips the offer
-Legacy:    sudo bash setup.sh server --url https://POOL --github-client-id ID --allow GITHUB_ID,...
-           (secret from AI_POOL_GITHUB_CLIENT_SECRET or a prompt; kept on rerun)
+OAuth:     sudo bash setup.sh server --url https://POOL --github-client-id ID --allow GITHUB_ID,...
+           (secret from COFFER_GITHUB_CLIENT_SECRET or a prompt; kept on rerun)
 Engineer:  bash setup.sh client https://POOL [--codex] [--statusline]
 USAGE
 }
@@ -55,7 +55,7 @@ install_server() {
     [ -z "$client_id$allow$org$access" ] || die "--local takes no GitHub options."
   elif [ -n "$client_id$allow" ]; then
     mode=oauth
-  elif [ -z "$org$access" ] && grep -qx 'AI_POOL_AUTH=local' "$ETC/server.env" 2>/dev/null; then
+  elif [ -z "$org$access" ] && grep -qx 'COFFER_AUTH=local' "$ETC/server.env" 2>/dev/null; then
     mode=local  # rerun of a local install
   elif [ -z "$org$access" ] && [ ! -f "$ETC/server.env" ] && [ -t 0 ]; then
     printf 'Sign-in: 1) local accounts with invite links (no GitHub)  2) GitHub organization [1]: ' >&2
@@ -113,7 +113,7 @@ install_server() {
     fi
   fi
   [ "$https" = 1 ] || https=""
-  if [ -z "${AI_POOL_NO_SYSTEMD-}" ]; then
+  if [ -z "${COFFER_NO_SYSTEMD-}" ]; then
     [ "$(id -u)" = 0 ] || die "Run as root: sudo bash setup.sh server ..."
     command -v systemctl >/dev/null || die "systemd required."
   fi
@@ -121,9 +121,9 @@ install_server() {
   if [ -n "$https" ]; then https_preflight; fi  # every HTTPS check runs before anything changes
 
   if [ "$mode" = oauth ]; then
-    secret=${AI_POOL_GITHUB_CLIENT_SECRET-}
+    secret=${COFFER_GITHUB_CLIENT_SECRET-}
     if [ -z "$secret" ] && [ -f "$ETC/server.env" ]; then
-      secret=$(sed -n 's/^AI_POOL_GITHUB_CLIENT_SECRET=//p' "$ETC/server.env")
+      secret=$(sed -n 's/^COFFER_GITHUB_CLIENT_SECRET=//p' "$ETC/server.env")
     fi
     if [ -z "$secret" ] && [ -t 0 ]; then
       printf 'GitHub OAuth client secret (not echoed): ' >&2
@@ -132,7 +132,7 @@ install_server() {
     printf '%s' "$secret" | grep -Eq '^[A-Za-z0-9._-]+$' || die "GitHub client secret missing or malformed."
   fi
 
-  if [ -z "${AI_POOL_NO_SYSTEMD-}" ]; then
+  if [ -z "${COFFER_NO_SYSTEMD-}" ]; then
     getent passwd "$SVC" >/dev/null ||
       useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$SVC"
   fi
@@ -142,22 +142,22 @@ install_server() {
   install -d -m 700 "$STATE"
   (cd "$src" && install -m 644 server.py usage.py reporter.py scheduler.py codex_probe.py LICENSE "$PREFIX/" &&
     install -m 644 web/index.html web/app.js web/app.css web/join.html web/join.js "$PREFIX/web/")
-  install -m 644 "$src/ai-pool-server.service" "$UNIT_DIR/$SVC.service"
+  install -m 644 "$src/coffer.service" "$UNIT_DIR/$SVC.service"
   tmp=$(mktemp "$ETC/.env.XXXXXX")
   chmod 640 "$tmp"
   {
-    printf 'AI_POOL_PUBLIC_URL=%s\n' "${url%/}"
+    printf 'COFFER_PUBLIC_URL=%s\n' "${url%/}"
     if [ "$mode" = local ]; then
-      printf 'AI_POOL_AUTH=local\n'
+      printf 'COFFER_AUTH=local\n'
     elif [ "$mode" = oauth ]; then
-      printf 'AI_POOL_GITHUB_CLIENT_ID=%s\n' "$client_id"
-      printf 'AI_POOL_GITHUB_CLIENT_SECRET=%s\n' "$secret"
-      printf 'AI_POOL_ALLOWED_GITHUB_IDS=%s\n' "$allow"
+      printf 'COFFER_GITHUB_CLIENT_ID=%s\n' "$client_id"
+      printf 'COFFER_GITHUB_CLIENT_SECRET=%s\n' "$secret"
+      printf 'COFFER_ALLOWED_GITHUB_IDS=%s\n' "$allow"
     else
-      if [ "$access" = team ]; then printf 'AI_POOL_GITHUB_TEAM=%s\n' "$team"; fi
-      printf 'AI_POOL_GITHUB_ORG=%s\n' "$org"
+      if [ "$access" = team ]; then printf 'COFFER_GITHUB_TEAM=%s\n' "$team"; fi
+      printf 'COFFER_GITHUB_ORG=%s\n' "$org"
     fi
-    printf 'AI_POOL_LISTEN=127.0.0.1:%s\n' "$port"
+    printf 'COFFER_LISTEN=127.0.0.1:%s\n' "$port"
   } >"$tmp"
   mv -f "$tmp" "$ETC/server.env"
   setup_code=""
@@ -174,7 +174,7 @@ with open(tmp, "w") as f:
 os.replace(tmp, sys.argv[1])
 print(code)' "$STATE/bootstrap.json" "$mode")
   fi
-  if [ -n "${AI_POOL_NO_SYSTEMD-}" ]; then
+  if [ -n "${COFFER_NO_SYSTEMD-}" ]; then
     echo "Files installed under ${ROOT:-/}; systemd skipped."
     if [ -n "$https" ]; then https_apply; fi
     report_next
@@ -338,24 +338,27 @@ install_client() {
   [ "$(id -u)" != 0 ] || die "Run the client install as yourself, not root."
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10+ required."
   src=${SELF_DIR:-$(cd "$(dirname "$0")" && pwd)}
-  share=${XDG_DATA_HOME:-$HOME/.local/share}/ai-pool
+  share=${XDG_DATA_HOME:-$HOME/.local/share}/coffer
   bin=$HOME/.local/bin
+  if [ -L "$bin/coffer" ] || { [ -e "$bin/coffer" ] && ! grep -qF "$share/reporter.py" "$bin/coffer"; }; then
+    die "$bin/coffer already exists. Move it before installing Coffer."
+  fi
   install -d -m 700 "$share"
   install -d -m 755 "$bin"
   install -m 644 "$src/reporter.py" "$src/usage.py" "$src/codex_probe.py" "$src/scheduler.py" "$share/"
-  printf '#!/bin/sh\nexec python3 -I -B "%s/reporter.py" "$@"\n' "$share" >"$bin/ai-pool"
-  chmod 755 "$bin/ai-pool"
-  echo "Installed $bin/ai-pool"
-  "$bin/ai-pool" pair "$url"
+  printf '#!/bin/sh\nexec python3 -I -B "%s/reporter.py" "$@"\n' "$share" >"$bin/coffer"
+  chmod 755 "$bin/coffer"
+  echo "Installed $bin/coffer"
+  "$bin/coffer" pair "$url"
   if [ -n "$statusline" ]; then
-    AI_POOL_LAUNCHER="$bin/ai-pool" "$bin/ai-pool" install-statusline || true
+    COFFER_LAUNCHER="$bin/coffer" "$bin/coffer" install-statusline || true
   fi
   if [ -n "$codex" ]; then
-    "$bin/ai-pool" install-codex ||
-      die "Device paired. Fix the scheduler error above, then run $bin/ai-pool install-codex."
+    "$bin/coffer" install-codex ||
+      die "Device paired. Fix the scheduler error above, then run $bin/coffer install-codex."
     echo "Save a Codex offer above 0% in your dashboard to start reporting."
   fi
-  case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH to run ai-pool directly." ;; esac
+  case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH to run coffer directly." ;; esac
 }
 
 main() {

@@ -1,30 +1,30 @@
-"""AI plan pool web server. Python 3.10+ standard library only.
+"""Coffer web server. Python 3.10+ standard library only.
 
 Runs on 127.0.0.1 behind an HTTPS reverse proxy. Members sign in with GitHub
 or, in local mode, with a username and password. A GitHub user token is used
 once to read the numeric user ID and then dropped.
 
 Three ways to decide who gets in:
-  Local mode (AI_POOL_AUTH=local): no GitHub. The installer's one-time code
+  Local mode (COFFER_AUTH=local): no GitHub. The installer's one-time code
     creates the admin at /setup. The admin hands out single-use invite and
     password-reset links. Accounts live in their own database (local.db).
-  GitHub App mode (AI_POOL_GITHUB_ORG set): the admin registers a private,
+  GitHub App mode (COFFER_GITHUB_ORG set): the admin registers a private,
     org-owned GitHub App through /setup with a one-time code from the installer.
     Active org members (numeric IDs, private members included) get in. The
     member list is read with the app's installation token and cached briefly.
-  OAuth allowlist mode (legacy): AI_POOL_GITHUB_CLIENT_ID/SECRET plus numeric
-    IDs in AI_POOL_ALLOWED_GITHUB_IDS.
+  OAuth allowlist mode: COFFER_GITHUB_CLIENT_ID/SECRET plus numeric
+    IDs in COFFER_ALLOWED_GITHUB_IDS.
 
-Configuration (environment, normally /etc/ai-pool-server/server.env):
-  AI_POOL_PUBLIC_URL          https://pool.example.com (the proxy's URL)
-  AI_POOL_AUTH                local, or unset for GitHub
-  AI_POOL_GITHUB_ORG          organization login (GitHub App mode)
-  AI_POOL_GITHUB_CLIENT_ID    OAuth app client ID (allowlist mode)
-  AI_POOL_GITHUB_CLIENT_SECRET
-  AI_POOL_ALLOWED_GITHUB_IDS  comma-separated numeric IDs
-  AI_POOL_LISTEN              127.0.0.1:8795
-  AI_POOL_DB                  /var/lib/ai-pool-server/pool.db (local.db in local mode)
-  AI_POOL_STATE_DIR           defaults to the database's directory; holds
+Configuration (environment, normally /etc/coffer/server.env):
+  COFFER_PUBLIC_URL          https://pool.example.com (the proxy's URL)
+  COFFER_AUTH                local, or unset for GitHub
+  COFFER_GITHUB_ORG          organization login (GitHub App mode)
+  COFFER_GITHUB_CLIENT_ID    OAuth app client ID (allowlist mode)
+  COFFER_GITHUB_CLIENT_SECRET
+  COFFER_ALLOWED_GITHUB_IDS  comma-separated numeric IDs
+  COFFER_LISTEN              127.0.0.1:8795
+  COFFER_DB                  /var/lib/coffer/pool.db (local.db in local mode)
+  COFFER_STATE_DIR           defaults to the database's directory; holds
                               bootstrap.json, github-app.json and github-app.pem
 """
 
@@ -59,9 +59,9 @@ SESSION_TTL = 12 * 3600
 STATE_TTL = 600
 PAIR_TTL = 600
 MAX_BODY = 16 * 1024
-SESSION_COOKIE = "__Host-aipool_session"
-STATE_COOKIE = "__Host-aipool_state"
-SETUP_COOKIE = "__Host-aipool_setup"
+SESSION_COOKIE = "__Host-coffer_session"
+STATE_COOKIE = "__Host-coffer_state"
+SETUP_COOKIE = "__Host-coffer_setup"
 MEMBER_PAGES = 100  # 10,000 members at 100 per page
 CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ23456789"
 INVITE_TTL = 3 * 86400
@@ -196,28 +196,28 @@ def write_private(path: Path, text: str) -> None:
 
 class Config:
     def __init__(self, env=os.environ):
-        self.public_url = env.get("AI_POOL_PUBLIC_URL", "").rstrip("/")
+        self.public_url = env.get("COFFER_PUBLIC_URL", "").rstrip("/")
         p = urllib.parse.urlsplit(self.public_url)
         local = p.hostname in ("127.0.0.1", "localhost")
         if p.scheme != "https" and not (p.scheme == "http" and local):
-            raise SystemExit("AI_POOL_PUBLIC_URL must be https://")
+            raise SystemExit("COFFER_PUBLIC_URL must be https://")
         self.origin = f"{p.scheme}://{p.netloc}"
-        self.listen = env.get("AI_POOL_LISTEN", "127.0.0.1:8795")
-        self.auth = env.get("AI_POOL_AUTH", "").strip().lower() or "github"
+        self.listen = env.get("COFFER_LISTEN", "127.0.0.1:8795")
+        self.auth = env.get("COFFER_AUTH", "").strip().lower() or "github"
         if self.auth not in ("github", "local"):
-            raise SystemExit("AI_POOL_AUTH must be local or unset")
+            raise SystemExit("COFFER_AUTH must be local or unset")
         self.local = self.auth == "local"
-        self.db = env.get("AI_POOL_DB") or (
-            "/var/lib/ai-pool-server/" + ("local.db" if self.local else "pool.db")
+        self.db = env.get("COFFER_DB") or (
+            "/var/lib/coffer/" + ("local.db" if self.local else "pool.db")
         )
-        self.state_dir = Path(env.get("AI_POOL_STATE_DIR") or Path(self.db).parent)
+        self.state_dir = Path(env.get("COFFER_STATE_DIR") or Path(self.db).parent)
         # Overridable only so tests can stand in a fake GitHub and a short cache.
-        self.oauth_base = env.get("AI_POOL_GITHUB_OAUTH_BASE", "https://github.com")
-        self.api_base = env.get("AI_POOL_GITHUB_API_BASE", "https://api.github.com")
-        self.member_ttl = int(env.get("AI_POOL_MEMBER_TTL", "60"))
-        self.member_max_age = int(env.get("AI_POOL_MEMBER_MAX_AGE", "300"))
-        self.org = env.get("AI_POOL_GITHUB_ORG", "").strip()
-        self.team = env.get("AI_POOL_GITHUB_TEAM", "").strip()
+        self.oauth_base = env.get("COFFER_GITHUB_OAUTH_BASE", "https://github.com")
+        self.api_base = env.get("COFFER_GITHUB_API_BASE", "https://api.github.com")
+        self.member_ttl = int(env.get("COFFER_MEMBER_TTL", "60"))
+        self.member_max_age = int(env.get("COFFER_MEMBER_MAX_AGE", "300"))
+        self.org = env.get("COFFER_GITHUB_ORG", "").strip()
+        self.team = env.get("COFFER_GITHUB_TEAM", "").strip()
         if self.team and (
             not self.org
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}", self.team)
@@ -230,27 +230,27 @@ class Config:
         self.client_id = self.client_secret = ""
         if self.local:
             github = ("ORG", "TEAM", "CLIENT_ID", "CLIENT_SECRET")
-            if any(env.get("AI_POOL_GITHUB_" + k) for k in github) or env.get(
-                "AI_POOL_ALLOWED_GITHUB_IDS"
+            if any(env.get("COFFER_GITHUB_" + k) for k in github) or env.get(
+                "COFFER_ALLOWED_GITHUB_IDS"
             ):
                 raise SystemExit("Local mode takes no GitHub settings")
             # Test-only override; never below 2**14.
-            self.scrypt_n = int(env.get("AI_POOL_SCRYPT_N", str(2**17)))
+            self.scrypt_n = int(env.get("COFFER_SCRYPT_N", str(2**17)))
             if self.scrypt_n < 2**14 or self.scrypt_n & (self.scrypt_n - 1):
-                raise SystemExit("AI_POOL_SCRYPT_N must be a power of two >= 16384")
+                raise SystemExit("COFFER_SCRYPT_N must be a power of two >= 16384")
             return
         if self.org:
             if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", self.org):
-                raise SystemExit("AI_POOL_GITHUB_ORG must be an organization login")
+                raise SystemExit("COFFER_GITHUB_ORG must be an organization login")
             self.load_app()
             return
-        self.client_id = env.get("AI_POOL_GITHUB_CLIENT_ID", "")
-        self.client_secret = env.get("AI_POOL_GITHUB_CLIENT_SECRET", "")
+        self.client_id = env.get("COFFER_GITHUB_CLIENT_ID", "")
+        self.client_secret = env.get("COFFER_GITHUB_CLIENT_SECRET", "")
         if not self.client_id or not self.client_secret:
-            raise SystemExit("Set AI_POOL_GITHUB_ORG, or a GitHub client ID and secret")
-        ids = env.get("AI_POOL_ALLOWED_GITHUB_IDS", "")
+            raise SystemExit("Set COFFER_GITHUB_ORG, or a GitHub client ID and secret")
+        ids = env.get("COFFER_ALLOWED_GITHUB_IDS", "")
         if not re.fullmatch(r"\d+(,\d+)*", ids.replace(" ", "")):
-            raise SystemExit("AI_POOL_ALLOWED_GITHUB_IDS must list numeric GitHub IDs")
+            raise SystemExit("COFFER_ALLOWED_GITHUB_IDS must list numeric GitHub IDs")
         self.allowed = {int(x) for x in ids.replace(" ", "").split(",")}
 
     @property
@@ -900,7 +900,7 @@ class App:
     def manifest(self) -> dict:
         u = self.c.public_url
         return {
-            "name": f"ai-pool-{self.c.org}"[:34],
+            "name": f"coffer-{self.c.org}"[:34],
             "url": u,
             "redirect_url": u + "/setup/callback",
             "callback_urls": [u + "/oauth/callback"],
@@ -1182,18 +1182,20 @@ class App:
         return {"paired": name}
 
     def pair_poll(self, auth: str | None) -> dict:
-        try:
-            self.device(auth, "status")
-            return {"state": "approved"}
-        except HTTPError:
-            pass
+        # Approval atomically moves a pending row into devices. Check in that order.
         token = (auth or "")[7:].strip()
         if self.s.q(
             "SELECT 1 FROM pairings WHERE token_hash = ? AND expires > ?",
             (digest(token), self.now()),
         ):
             return {"state": "pending"}
-        raise HTTPError(410, "pairing expired or unknown")
+        try:
+            self.device(auth, "status")
+        except HTTPError as exc:
+            if exc.status != 401:
+                raise
+            raise HTTPError(410, "pairing expired or unknown") from None
+        return {"state": "approved"}
 
 
 LOGO = (
@@ -1204,7 +1206,7 @@ LOGO = (
 
 class Handler(BaseHTTPRequestHandler):
     app: App
-    server_version = "ai-pool"
+    server_version = "coffer"
     sys_version = ""
 
     def log_message(self, fmt, *args):
@@ -1261,8 +1263,8 @@ class Handler(BaseHTTPRequestHandler):
         doc = (
             '<!doctype html>\n<html lang="en">\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
-            '<title>AI Plan Pool · Setup</title>\n<link rel="stylesheet" href="/app.css">\n'
-            f"<main>\n<header><strong>{LOGO}AI Plan Pool</strong></header>\n{inner}\n</main>\n</html>\n"
+            '<title>Coffer · Setup</title>\n<link rel="stylesheet" href="/app.css">\n'
+            f"<main>\n<header><strong>{LOGO}Coffer</strong></header>\n{inner}\n</main>\n</html>\n"
         )
         hdrs = list(extra) + ([("Content-Security-Policy", csp)] if csp else [])
         self.send(status, doc.encode(), "text/html; charset=utf-8", hdrs)
@@ -1547,7 +1549,7 @@ def make_server(config: Config) -> ThreadingHTTPServer:
 def main():
     server = make_server(Config())
     sys.stderr.write(
-        f"ai-pool listening on {server.server_address[0]}:{server.server_address[1]}\n"
+        f"Coffer listening on {server.server_address[0]}:{server.server_address[1]}\n"
     )
     server.serve_forever()
 

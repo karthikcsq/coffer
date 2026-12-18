@@ -87,7 +87,7 @@ class FakeApp(FakeGitHub):
             self.reply(
                 {
                     "id": 77,
-                    "slug": "ai-pool-acme",
+                    "slug": "coffer-acme",
                     "client_id": CLIENT_ID,
                     "client_secret": APP_SECRET,
                     "webhook_secret": None,
@@ -131,7 +131,7 @@ class FakeApp(FakeGitHub):
             return
         if url.path in (
             f"/orgs/{ORG}/members",
-            f"/orgs/{ORG}/teams/ai-pool-users/members",
+            f"/orgs/{ORG}/teams/coffer-users/members",
         ):
             roster = FakeApp.members
             if FakeApp.team_only and url.path == f"/orgs/{ORG}/members":
@@ -222,9 +222,9 @@ class AppModeTest(unittest.TestCase):
 
     def start(self, **env):
         env = {
-            "AI_POOL_GITHUB_ORG": ORG,
-            "AI_POOL_MEMBER_TTL": "1",
-            "AI_POOL_MEMBER_MAX_AGE": "2",
+            "COFFER_GITHUB_ORG": ORG,
+            "COFFER_MEMBER_TTL": "1",
+            "COFFER_MEMBER_MAX_AGE": "2",
             **env,
         }
         pool = Pool(self.tmp, env_extra=env, gh_handler=FakeApp)
@@ -239,7 +239,7 @@ class AppModeTest(unittest.TestCase):
         manifest = json.loads(
             html.unescape(re.search(r'name="manifest" value="([^"]+)"', page).group(1))
         )
-        cookie = re.search(r"(__Host-aipool_setup=[^;]+)", headers["Set-Cookie"]).group(
+        cookie = re.search(r"(__Host-coffer_setup=[^;]+)", headers["Set-Cookie"]).group(
             1
         )
         state = urllib.parse.parse_qs(urllib.parse.urlsplit(action).query)["state"][0]
@@ -257,13 +257,13 @@ class AppModeTest(unittest.TestCase):
 
     def test_team_only_denies_other_org_members_and_removed_devices(self):
         FakeApp.team_only = True
-        self.check_lifecycle("ai-pool-users")
+        self.check_lifecycle("coffer-users")
 
     def check_lifecycle(self, team):
         state = self.tmp
         code = secrets.token_urlsafe(24)
         write_bootstrap(state, code)
-        pool = self.start(AI_POOL_GITHUB_TEAM=team)
+        pool = self.start(COFFER_GITHUB_TEAM=team)
         self.assertEqual(
             pool.request("GET", "/api/me")[2],
             {"signed_in": False, "setup_pending": True, "auth": "github"},
@@ -294,7 +294,7 @@ class AppModeTest(unittest.TestCase):
 
         # State is bound to the browser cookie and single use.
         self.assertEqual(
-            pool.request("GET", cb, headers={"Cookie": "__Host-aipool_setup=other"})[0],
+            pool.request("GET", cb, headers={"Cookie": "__Host-coffer_setup=other"})[0],
             400,
         )
         self.assertEqual(pool.request("GET", cb)[0], 400)
@@ -302,7 +302,7 @@ class AppModeTest(unittest.TestCase):
         self.assertEqual(status, 303)
         self.assertEqual(
             h["Location"],
-            f"{pool.gh_url}/apps/ai-pool-acme/installations/new/permissions?target_id={ORG_ID}",
+            f"{pool.gh_url}/apps/coffer-acme/installations/new/permissions?target_id={ORG_ID}",
         )
         self.assertEqual(pool.request("GET", cb, headers={"Cookie": cookie})[0], 400)
         for name in ("github-app.json", "github-app.pem"):
@@ -337,7 +337,7 @@ class AppModeTest(unittest.TestCase):
             [sys.executable, "-I", "-B", str(HERE / "reporter.py"), "pair", pool.url],
         )
         self.assertEqual(rc, 0, err)
-        token = json.loads((home / ".config/ai-pool/config.json").read_text())["token"]
+        token = json.loads((home / ".config/coffer/config.json").read_text())["token"]
         auth = {"Authorization": "Bearer " + token}
         self.assertEqual(pool.request("GET", "/api/status", headers=auth)[0], 200)
 
@@ -401,8 +401,8 @@ class AppModeTest(unittest.TestCase):
             "PATH": os.environ["PATH"],
             "TMPDIR": tempfile.gettempdir(),
             "HOME": str(self.tmp / "admin"),
-            "AI_POOL_ROOT": str(root),
-            "AI_POOL_NO_SYSTEMD": "1",
+            "COFFER_ROOT": str(root),
+            "COFFER_NO_SYSTEMD": "1",
         }
         args = [
             "bash",
@@ -411,7 +411,7 @@ class AppModeTest(unittest.TestCase):
             "--url",
             "https://pool.example.com",
             "--team",
-            "ai-pool-users",
+            "coffer-users",
             "--org",
             ORG,
         ]
@@ -420,13 +420,13 @@ class AppModeTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         code = re.search(r"^    (\S+)$", r.stdout, re.M).group(1)
-        state = root / "var/lib/ai-pool-server"
+        state = root / "var/lib/coffer"
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
         self.assertEqual((state / "bootstrap.json").stat().st_mode & 0o777, 0o600)
         self.assertNotIn(code, (state / "bootstrap.json").read_text())
-        env_text = (root / "etc/ai-pool-server/server.env").read_text()
-        self.assertIn(f"AI_POOL_GITHUB_ORG={ORG}\n", env_text)
-        self.assertIn("AI_POOL_GITHUB_TEAM=ai-pool-users", env_text)
+        env_text = (root / "etc/coffer/server.env").read_text()
+        self.assertIn(f"COFFER_GITHUB_ORG={ORG}\n", env_text)
+        self.assertIn("COFFER_GITHUB_TEAM=coffer-users", env_text)
         self.assertNotIn("SECRET", env_text)
         for option in (
             [],
@@ -456,7 +456,7 @@ class AppModeTest(unittest.TestCase):
         pool = Pool(
             self.tmp,
             env_file,
-            root / "opt/ai-pool-server/server.py",
+            root / "opt/coffer/server.py",
             db=state / "pool.db",
             gh_handler=FakeApp,
         )

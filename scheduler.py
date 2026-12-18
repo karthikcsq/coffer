@@ -1,4 +1,4 @@
-"""Per-user schedule for `ai-pool codex-once`: systemd user timer or macOS LaunchAgent.
+"""Per-user schedule for `coffer codex-once`: systemd user timer or macOS LaunchAgent.
 
 No sudo. Units live under the user's own config directories. The PATH and the
 codex path seen at install time are written into the unit, since timers and
@@ -17,8 +17,8 @@ from pathlib import Path
 __all__ = ["install", "uninstall", "unit_paths", "INTERVAL"]
 
 INTERVAL = 120  # seconds
-NAME = "ai-pool-codex"
-LABEL = "com.ai-pool.codex"
+NAME = "coffer-codex"
+LABEL = "com.coffer.codex"
 
 
 def _platform(plat: str | None) -> str:
@@ -62,14 +62,14 @@ def install(argv: list[str], env: dict[str, str], plat: str | None = None) -> st
             for k, v in sorted(env.items())
         )
         paths[0].write_text(
-            "[Unit]\nDescription=ai-pool Codex quota reading\n\n[Service]\n"
+            "[Unit]\nDescription=Coffer Codex quota reading\n\n[Service]\n"
             "Type=oneshot\n"
             f"{envlines}"
             f"ExecStart={' '.join(_systemd_quote(a) for a in argv)}\n"
             "TimeoutStartSec=60\nStandardOutput=null\n"
         )
         paths[1].write_text(
-            "[Unit]\nDescription=ai-pool Codex quota reading every 2 minutes\n\n[Timer]\n"
+            "[Unit]\nDescription=Coffer Codex quota reading every 2 minutes\n\n[Timer]\n"
             f"OnBootSec=60\nOnUnitActiveSec={INTERVAL}\nAccuracySec=15\n\n"
             "[Install]\nWantedBy=timers.target\n"
         )

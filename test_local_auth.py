@@ -23,7 +23,7 @@ from test_server import HERE, Browser, Pool, claude_payload, cli_env, pair
 sys.path.insert(0, str(HERE))
 import server  # noqa: E402
 
-FAST = {"AI_POOL_SCRYPT_N": "16384"}  # tests only; production uses 2**17
+FAST = {"COFFER_SCRYPT_N": "16384"}  # tests only; production uses 2**17
 ADMIN_PW = "correct horse battery"
 
 
@@ -36,8 +36,8 @@ def install(tmp: Path, *extra):
         "PATH": os.environ["PATH"],
         "TMPDIR": tempfile.gettempdir(),
         "HOME": str(tmp / "admin"),
-        "AI_POOL_ROOT": str(tmp / "root"),
-        "AI_POOL_NO_SYSTEMD": "1",
+        "COFFER_ROOT": str(tmp / "root"),
+        "COFFER_NO_SYSTEMD": "1",
     }
     args = [
         "bash",
@@ -69,14 +69,14 @@ class LocalAuthTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.code = setup_code(r.stdout)
         self.assertTrue(self.code, r.stdout)
-        self.state = self.tmp / "root/var/lib/ai-pool-server"
-        env_file = self.tmp / "root/etc/ai-pool-server/server.env"
-        self.assertIn("AI_POOL_AUTH=local\n", env_file.read_text())
+        self.state = self.tmp / "root/var/lib/coffer"
+        env_file = self.tmp / "root/etc/coffer/server.env"
+        self.assertIn("COFFER_AUTH=local\n", env_file.read_text())
         self.assertNotIn("GITHUB", env_file.read_text())
         self.pool = Pool(
             self.tmp,
             env_file,
-            self.tmp / "root/opt/ai-pool-server/server.py",
+            self.tmp / "root/opt/coffer/server.py",
             db=self.state / "local.db",
             env_extra=FAST,
         )
@@ -376,9 +376,9 @@ class LocalUnitTest(unittest.TestCase):
 
     def config(self, **extra):
         env = {
-            "AI_POOL_PUBLIC_URL": "http://127.0.0.1:1",
-            "AI_POOL_AUTH": "local",
-            "AI_POOL_DB": str(self.tmp / "local.db"),
+            "COFFER_PUBLIC_URL": "http://127.0.0.1:1",
+            "COFFER_AUTH": "local",
+            "COFFER_DB": str(self.tmp / "local.db"),
             **FAST,
             **extra,
         }
@@ -406,9 +406,9 @@ class LocalUnitTest(unittest.TestCase):
 
     def test_isolation_and_hash_parameters(self):
         with self.assertRaises(SystemExit):
-            self.config(AI_POOL_GITHUB_ORG="acme")
+            self.config(COFFER_GITHUB_ORG="acme")
         with self.assertRaises(SystemExit):
-            self.config(AI_POOL_SCRYPT_N="1024")
+            self.config(COFFER_SCRYPT_N="1024")
         cfg = self.config()
         server.Store(cfg.db, "local")
         with self.assertRaises(SystemExit):
@@ -419,7 +419,7 @@ class LocalUnitTest(unittest.TestCase):
             server.Store(str(github_db), "local")
         self.assertTrue(
             server.Config(
-                {"AI_POOL_PUBLIC_URL": "https://x.example", "AI_POOL_AUTH": "local"}
+                {"COFFER_PUBLIC_URL": "https://x.example", "COFFER_AUTH": "local"}
             ).db.endswith("/local.db")
         )
         h = server.hash_password(ADMIN_PW, 2**17)  # OWASP default

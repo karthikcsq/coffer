@@ -130,7 +130,7 @@ class Base(unittest.TestCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
-        cfg = self.home / ".config" / "ai-pool"
+        cfg = self.home / ".config" / "coffer"
         cfg.mkdir(parents=True, mode=0o700)
         (cfg / "config.json").write_text(
             json.dumps(
@@ -243,7 +243,7 @@ class CodexOnceTests(Base):
         self.assertFalse(self.codex_log.exists())
 
     def test_unpaired(self):
-        (self.home / ".config" / "ai-pool" / "config.json").unlink()
+        (self.home / ".config" / "coffer" / "config.json").unlink()
         r = self.run_cli("codex-once", "--quiet")
         self.assertEqual(r.returncode, 1)
         self.assertIn("Not paired", r.stderr)
@@ -256,24 +256,24 @@ class ScheduleTests(Base):
     def test_install_linux_captures_path_and_unpair_removes(self):
         if not sys.platform.startswith("linux"):
             self.skipTest("linux scheduler")
-        r = self.run_cli("install-codex", AI_POOL_LAUNCHER="/opt/my tools/ai-pool")
+        r = self.run_cli("install-codex", COFFER_LAUNCHER="/opt/my tools/coffer")
         self.assertEqual(r.returncode, 0, r.stderr)
-        svc = (self.unit_dir() / "ai-pool-codex.service").read_text()
-        timer = (self.unit_dir() / "ai-pool-codex.timer").read_text()
+        svc = (self.unit_dir() / "coffer-codex.service").read_text()
+        timer = (self.unit_dir() / "coffer-codex.timer").read_text()
         self.assertIn(f'Environment="PATH={self.bin}:/usr/bin:/bin"', svc)
-        self.assertIn(f'Environment="AI_POOL_CODEX={self.bin / "codex"}"', svc)
-        self.assertIn('ExecStart="/opt/my tools/ai-pool" "codex-once" "--quiet"', svc)
+        self.assertIn(f'Environment="COFFER_CODEX={self.bin / "codex"}"', svc)
+        self.assertIn('ExecStart="/opt/my tools/coffer" "codex-once" "--quiet"', svc)
         self.assertIn("OnUnitActiveSec=120", timer)
         log = self.sched_log.read_text()
-        self.assertIn("systemctl --user enable --now ai-pool-codex.timer", log)
+        self.assertIn("systemctl --user enable --now coffer-codex.timer", log)
         self.assertFalse(self.codex_log.exists())  # installing reads nothing
 
         r = self.run_cli("unpair")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse((self.unit_dir() / "ai-pool-codex.service").exists())
-        self.assertFalse((self.unit_dir() / "ai-pool-codex.timer").exists())
+        self.assertFalse((self.unit_dir() / "coffer-codex.service").exists())
+        self.assertFalse((self.unit_dir() / "coffer-codex.timer").exists())
         self.assertIn(
-            "systemctl --user disable --now ai-pool-codex.timer",
+            "systemctl --user disable --now coffer-codex.timer",
             self.sched_log.read_text(),
         )
 
@@ -290,7 +290,7 @@ class ScheduleTests(Base):
         r = self.run_cli("install-codex", FAKE_SCHED_EXIT="1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("Could not schedule", r.stderr)
-        self.assertEqual(list(self.unit_dir().glob("ai-pool-codex.*")), [])
+        self.assertEqual(list(self.unit_dir().glob("coffer-codex.*")), [])
 
     def test_uninstall_codex_when_absent(self):
         r = self.run_cli("uninstall-codex")
@@ -307,7 +307,7 @@ class ScheduleTests(Base):
         os.environ.update(self.env())
         try:
             msg = scheduler.install(
-                ["/x/ai-pool", "codex-once", "--quiet"],
+                ["/x/coffer", "codex-once", "--quiet"],
                 {"PATH": "/a:/b"},
                 plat="darwin",
             )
@@ -315,7 +315,7 @@ class ScheduleTests(Base):
             self.assertTrue(str(plist).startswith(str(self.home)))
             doc = plistlib.loads(plist.read_bytes())
             self.assertEqual(
-                doc["ProgramArguments"], ["/x/ai-pool", "codex-once", "--quiet"]
+                doc["ProgramArguments"], ["/x/coffer", "codex-once", "--quiet"]
             )
             self.assertEqual(doc["StartInterval"], 120)
             self.assertEqual(doc["EnvironmentVariables"], {"PATH": "/a:/b"})
@@ -327,7 +327,7 @@ class ScheduleTests(Base):
             self.assertTrue(scheduler.uninstall(plat="darwin"))
             self.assertFalse(plist.exists())
             self.assertIn(
-                f"launchctl bootout gui/{os.getuid()}/com.ai-pool.codex",
+                f"launchctl bootout gui/{os.getuid()}/com.coffer.codex",
                 self.sched_log.read_text(),
             )
         finally:

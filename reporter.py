@@ -1,17 +1,17 @@
-"""ai-pool: local reporter for the AI plan pool. Python 3.10+ standard library.
+"""coffer: local reporter for Coffer. Python 3.10+ standard library.
 
-  ai-pool pair https://pool.example.com     pair once through your signed-in browser
-  ai-pool report < usage.json               send one normalized reading
-  ai-pool statusline [--then CMD]           Claude statusLine hook; reports, then runs CMD
-  ai-pool install-statusline                add the hook if you have no statusLine yet
-  ai-pool codex-once [--quiet]              read Codex limits via your Codex CLI and report
-  ai-pool install-codex                     run codex-once every 2 minutes (user timer)
-  ai-pool uninstall-codex                   remove that schedule
-  ai-pool status [--json]                   your offer and the team counts
-  ai-pool unpair                            revoke this device's token
+  coffer pair https://pool.example.com     pair once through your signed-in browser
+  coffer report < usage.json               send one normalized reading
+  coffer statusline [--then CMD]           Claude statusLine hook; reports, then runs CMD
+  coffer install-statusline                add the hook if you have no statusLine yet
+  coffer codex-once [--quiet]              read Codex limits via your Codex CLI and report
+  coffer install-codex                     run codex-once every 2 minutes (user timer)
+  coffer uninstall-codex                   remove that schedule
+  coffer status [--json]                   your offer and the team counts
+  coffer unpair                            revoke this device's token
 
 Only {provider, remaining, reset, blocked} leaves the machine. The token lives in
-$AI_POOL_CONFIG_DIR or ~/.config/ai-pool/config.json with mode 600.
+$COFFER_CONFIG_DIR or ~/.config/coffer/config.json with mode 600.
 """
 
 from __future__ import annotations
@@ -41,10 +41,10 @@ THROTTLE = 30  # seconds between identical-provider reports from the statusline
 
 
 def config_dir() -> Path:
-    if os.environ.get("AI_POOL_CONFIG_DIR"):
-        return Path(os.environ["AI_POOL_CONFIG_DIR"])
+    if os.environ.get("COFFER_CONFIG_DIR"):
+        return Path(os.environ["COFFER_CONFIG_DIR"])
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "ai-pool"
+    return Path(base) / "coffer"
 
 
 def write_private(path: Path, data: str) -> None:
@@ -65,7 +65,7 @@ def load_config() -> dict:
     try:
         doc = json.loads(path.read_text())
     except FileNotFoundError:
-        raise SystemExit("Not paired. Run: ai-pool pair https://YOUR-POOL") from None
+        raise SystemExit("Not paired. Run: coffer pair https://YOUR-POOL") from None
     if path.stat().st_mode & 0o077:
         raise SystemExit(f"{path} is readable by others. Run: chmod 600 {path}")
     return doc
@@ -113,7 +113,7 @@ def cmd_pair(args) -> int:
         f"Open {doc['verify_url']} while signed in and enter code {doc['user_code']}",
         flush=True,
     )
-    if not os.environ.get("AI_POOL_NO_BROWSER"):
+    if not os.environ.get("COFFER_NO_BROWSER"):
         webbrowser.open(doc["verify_url"])
     deadline = time.time() + doc["expires_in"]
     while time.time() < deadline:
@@ -123,13 +123,13 @@ def cmd_pair(args) -> int:
                 config_dir() / "config.json", json.dumps({"url": url, "token": token})
             )
             print(
-                f"Paired {name}. Revoke it any time from the dashboard or with: ai-pool unpair"
+                f"Paired {name}. Revoke it any time from the dashboard or with: coffer unpair"
             )
             return 0
         if status != 200:
             raise SystemExit(f"Pairing failed: {poll.get('error')}")
         time.sleep(doc.get("interval", 2))
-    raise SystemExit("Pairing code expired. Run ai-pool pair again.")
+    raise SystemExit("Pairing code expired. Run coffer pair again.")
 
 
 def send_reading(raw: str, quiet: bool, throttle: bool, timeout: float) -> dict | None:
@@ -172,12 +172,12 @@ def cmd_report(args) -> int:
 
 def cmd_statusline(args) -> int:
     raw = sys.stdin.read()
-    summary = "pool: no reading"
+    summary = "coffer: no reading"
     try:
         doc = send_reading(raw, quiet=True, throttle=True, timeout=2)
         if doc:
             team = doc["team"]
-            summary = f"pool: {team['with_headroom']['claude']}/{team['pledged']['claude']} ready"
+            summary = f"coffer: {team['with_headroom']['claude']}/{team['pledged']['claude']} ready"
     except (ValueError, OSError, SystemExit, KeyError):
         pass  # A status line must never fail because the pool is down.
     if args.then:
@@ -196,7 +196,7 @@ def claude_settings() -> Path:
 
 
 def self_command() -> str:
-    launcher = os.environ.get("AI_POOL_LAUNCHER")
+    launcher = os.environ.get("COFFER_LAUNCHER")
     if launcher:
         return shlex.quote(launcher)
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))}"
@@ -227,7 +227,7 @@ def cmd_install_statusline(args) -> int:
 
 
 def self_argv() -> list[str]:
-    launcher = os.environ.get("AI_POOL_LAUNCHER")
+    launcher = os.environ.get("COFFER_LAUNCHER")
     if launcher:
         return [os.path.abspath(launcher)]
     return [sys.executable, "-I", "-B", str(Path(__file__).resolve())]
@@ -270,8 +270,8 @@ def cmd_install_codex(args) -> int:
         codex = find_codex()
     except CodexError as e:
         raise SystemExit(str(e)) from None
-    env = {"PATH": os.environ.get("PATH", os.defpath), "AI_POOL_CODEX": codex}
-    for key in ("AI_POOL_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME"):
+    env = {"PATH": os.environ.get("PATH", os.defpath), "COFFER_CODEX": codex}
+    for key in ("COFFER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODEX_HOME"):
         if os.environ.get(key):
             env[key] = os.environ[key]
     try:
@@ -280,7 +280,7 @@ def cmd_install_codex(args) -> int:
         scheduler.uninstall()
         raise SystemExit(f"Could not schedule Codex readings: {e}") from None
     print(
-        "Codex is read every 2 minutes only while you offer it. Undo: ai-pool uninstall-codex"
+        "Codex is read every 2 minutes only while you offer it. Undo: coffer uninstall-codex"
     )
     return 0
 
@@ -327,7 +327,7 @@ def cmd_unpair(args) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="ai-pool", description="AI plan pool reporter")
+    ap = argparse.ArgumentParser(prog="coffer", description="Coffer reporter")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pair")
     p.add_argument("url")
