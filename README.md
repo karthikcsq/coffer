@@ -1,10 +1,10 @@
 # Coffer
 
-**Coffer helps your team put spare Claude Code and Codex usage to work before it expires.**
+**The goal of Coffer is to let you keep working when you hit your limit by drawing on spare Claude Code or Codex usage your teammates have offered.**
 
-Hit your Codex limit halfway through a code review? Check Coffer to see how many teammates have capacity to spare, then ask in team chat for someone to finish the review.
+Each teammate sets a weekly percentage once. Coffer tracks how much of that offer remains as they use their own plan. The dashboard and CLI show how many teammates have capacity available for each provider.
 
-Each teammate chooses how much of their weekly allowance to offer. Coffer shows the team a count and keeps individual balances private. Everyone runs work on their own account.
+The current release tracks offers and usage. Automatic routing through a teammate’s plan is still unimplemented.
 
 ## Join your team
 
