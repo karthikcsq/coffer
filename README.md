@@ -1,8 +1,10 @@
 # Coffer
 
-See how much Claude Code and Codex capacity your team has left. Each person picks a weekly percentage to offer. Teammates see how many people have room, and each person sees their own balance.
+**Coffer helps your team put spare Claude Code and Codex usage to work before it expires.**
 
-If you offer 20% and have 86% left, Coffer counts 6% as available. It monitors usage only. It can’t transfer tokens or run work on another person’s account.
+Hit your Codex limit halfway through a code review? Check Coffer to see how many teammates have capacity to spare, then ask in team chat for someone to finish the review.
+
+Each teammate chooses how much of their weekly allowance to offer. Coffer shows the team a count and keeps individual balances private. Everyone runs work on their own account.
 
 ## Join your team
 
